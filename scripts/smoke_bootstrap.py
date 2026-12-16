@@ -279,6 +279,7 @@ class BootstrapSmoke:
             )
             assert address[0]["addr_info"][0]["local"] == "10.13.13.1"
             assert address[0]["addr_info"][0]["prefixlen"] == 24
+            assert address[0]["mtu"] == 1420
             # Repeat on an existing interface; lost rules are repaired exactly once.
             self.command(
                 "exec", self.server, "iptables", "-t", "nat", "-F", "POSTROUTING"
@@ -288,8 +289,21 @@ class BootstrapSmoke:
                 "from bootstrap import bootstrap; from settings import Settings; "
                 "bootstrap(Settings.load())"
             )
+            mangle = ("exec", self.server, "iptables", "-t", "mangle", "-S", "FORWARD")
+            assert self.command(*mangle).count("wireguard-api-mss") == 2
+            self.command(
+                "exec",
+                "-e",
+                "WG_MSS_CLAMPING=false",
+                self.server,
+                "python",
+                "-c",
+                bootstrap,
+            )
+            assert "wireguard-api-mss" not in self.command(*mangle)
             for _ in range(2):
                 self.command("exec", self.server, "python", "-c", bootstrap)
+            assert self.command(*mangle).count("wireguard-api-mss") == 2
             nat = self.command(
                 "exec", self.server, "iptables", "-t", "nat", "-S", "POSTROUTING"
             )
@@ -332,6 +346,7 @@ class BootstrapSmoke:
                 ["iptables", "-w", "5", "-t", "nat", "-C"],
                 ["iptables", "-w", "5", "-t", "nat", "-A"],
                 ["iptables", "-w", "5", "-t", "filter", "-A"],
+                ["iptables", "-w", "5", "-t", "mangle", "-A"],
             ]
             for index, failure in enumerate(failures):
                 volume = self.volume(f"failure-{index}")

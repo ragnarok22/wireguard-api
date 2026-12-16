@@ -123,6 +123,20 @@ def test_configuration_full_ipv4_template() -> None:
     assert ConfigTemplate(config=rendered).model_dump() == {"config": expected}
 
 
+def test_explicit_client_mtu_is_applied_to_interface_only() -> None:
+    settings = Settings(
+        api_token=SecretStr("test-secret"),
+        server_endpoint="node.example.org",
+        mtu=1380,
+        client_mtu=1280,
+    )
+    config = client_config(settings, "10.13.13.2", KEY, "<YOUR_PRIVATE_KEY>", KEY)
+    interface, peer = config.split("[Peer]")
+    assert "MTU = 1280" in interface.splitlines()
+    assert "MTU" not in peer and "1380" not in config
+    assert f"PresharedKey = {KEY}" in peer.splitlines()
+
+
 def test_version_matches_project_metadata() -> None:
     metadata = tomllib.loads(
         Path(__file__).parents[1].joinpath("pyproject.toml").read_text()

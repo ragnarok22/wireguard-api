@@ -46,10 +46,13 @@ class _Commands:
         except ValueError, TypeError:
             raise WireGuardError("Invalid bootstrap command response") from None
 
-    def rule(self, table: str, chain: str, args: list[str]) -> None:
+    def rule(
+        self, table: str, chain: str, args: list[str], *, enabled: bool = True
+    ) -> None:
         prefix = ["iptables", "-w", "5", "-t", table]
-        if self.run([*prefix, "-C", chain, *args]) == "absent":
-            self.run([*prefix, "-A", chain, *args])
+        present = self.run([*prefix, "-C", chain, *args]) != "absent"
+        if present != enabled:
+            self.run([*prefix, "-A" if enabled else "-D", chain, *args])
 
 
 def _identity(settings: Settings, commands: _Commands) -> tuple[str, str]:
@@ -153,10 +156,43 @@ def bootstrap(settings: Settings) -> None:
         ],
         private + "\n",
     )
-    commands.run(["ip", "link", "set", "up", "dev", interface])
+    commands.run(
+        ["ip", "link", "set", "dev", interface, "mtu", str(settings.mtu), "up"]
+    )
     if commands.run(["sysctl", "-n", "net.ipv4.ip_forward"]).strip() != "1":
         commands.run(["sysctl", "-w", "net.ipv4.ip_forward=1"])
     network = str(expected.network)
+    # Both SYN and SYN-ACK advertise an MSS. Only manage our tagged rules
+    # on the two forwarding paths between this pool and the egress interface.
+    for incoming, outgoing, selector in (
+        (interface, egress, "-s"),
+        (egress, interface, "-d"),
+    ):
+        commands.rule(
+            "mangle",
+            "FORWARD",
+            [
+                "-i",
+                incoming,
+                "-o",
+                outgoing,
+                selector,
+                network,
+                "-p",
+                "tcp",
+                "--tcp-flags",
+                "SYN,RST",
+                "SYN",
+                "-m",
+                "comment",
+                "--comment",
+                "wireguard-api-mss",
+                "-j",
+                "TCPMSS",
+                "--clamp-mss-to-pmtu",
+            ],
+            enabled=settings.mss_clamping,
+        )
     commands.rule(
         "nat", "POSTROUTING", ["-s", network, "-o", egress, "-j", "MASQUERADE"]
     )

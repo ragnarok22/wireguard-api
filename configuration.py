@@ -10,11 +10,13 @@ def client_config(
     private_key: str,
     psk: str | None = None,
 ) -> str:
+    mtu_line = "" if settings.client_mtu is None else f"MTU = {settings.client_mtu}\n"
     psk_line = "" if psk is None else f"PresharedKey = {psk}\n"
     return (
         "[Interface]\n"
         f"PrivateKey = {private_key}\n"
         f"Address = {address}/32\n"
+        f"{mtu_line}"
         f"DNS = {settings.dns}\n\n"
         "[Peer]\n"
         f"PublicKey = {server_key}\n"

@@ -5,6 +5,7 @@ import math
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -15,6 +16,7 @@ from starlette.requests import Request
 from starlette.responses import Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+import network_metrics
 from metrics import Metrics, MetricsMiddleware
 from wireguard import PeerStats, Snapshot
 
@@ -104,6 +106,65 @@ def test_render_exports_typed_snapshot_and_pending_without_sensitive_fields() ->
         b"keepalive",
     ):
         assert forbidden not in payload
+
+
+def test_network_metrics_export_kernel_totals_and_follow_resets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    snmp = tmp_path / "snmp"
+    monkeypatch.setattr(network_metrics, "_SNMP", snmp)
+    monkeypatch.setattr(network_metrics, "_INTERFACES", tmp_path)
+    (tmp_path / "tun1").mkdir()
+    (tmp_path / "tun1" / "mtu").write_text("1380\n")
+    snmp.write_text(
+        "Ip: FragFails NewField FragCreates ReasmFails FragOKs ForwDatagrams\n"
+        "Ip: 69 33 56 2 28 9100\n"
+        "Udp: Other\nUdp: 101\n"
+        "Tcp: MaxConn RetransSegs OutSegs\nTcp: -1 42 200\n"
+    )
+    metrics = Metrics("tun1")
+    payload = metrics.render(None, -1)
+    assert samples(payload, "wireguard_interface_mtu_bytes") == [({}, 1380)]
+    assert samples(payload, "wireguard_netns_stats_available") == [({}, 1)]
+    for suffix, expected in (
+        ("ipv4_fragmentation_failures", 69),
+        ("ipv4_fragments_created", 56),
+        ("ipv4_reassembly_failures", 2),
+        ("ipv4_fragmentations", 28),
+        ("ipv4_forwarded_datagrams", 9100),
+        ("tcp_retransmitted_segments", 42),
+    ):
+        name = f"wireguard_netns_{suffix}_total"
+        assert f"# TYPE {name} counter".encode() in payload
+        assert samples(payload, name) == [({}, expected)]
+
+    # A partial read after namespace recreation must not repeat earlier samples.
+    snmp.write_text("Tcp: RetransSegs\nTcp: 0\nIp: FragFails\nIp: -1\n")
+    payload = metrics.render(snapshot(), 0)
+    assert samples(payload, "wireguard_netns_stats_available") == [({}, 0)]
+    assert samples(payload, "wireguard_netns_tcp_retransmitted_segments_total") == [
+        ({}, 0)
+    ]
+    assert not samples(payload, "wireguard_netns_ipv4_fragmentation_failures_total")
+
+
+@pytest.mark.parametrize(
+    "content",
+    [None, "Ip: FragFails\n", "Ip: FragFails\nTcp: 1\n", "Ip: FragFails\nIp: 1 2\n"],
+)
+def test_unavailable_or_invalid_network_stats_do_not_break_other_metrics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, content: str | None
+) -> None:
+    snmp = tmp_path / "snmp"
+    if content is not None:
+        snmp.write_text(content)
+    monkeypatch.setattr(network_metrics, "_SNMP", snmp)
+    monkeypatch.setattr(network_metrics, "_INTERFACES", tmp_path)
+    payload = Metrics().render(snapshot(), 0)
+    assert samples(payload, "wireguard_available") == [({}, 1)]
+    assert math.isnan(samples(payload, "wireguard_interface_mtu_bytes")[0][1])
+    assert samples(payload, "wireguard_netns_stats_available") == [({}, 0)]
+    assert not samples(payload, "wireguard_netns_ipv4_fragmentation_failures_total")
 
 
 @pytest.mark.parametrize("handshake", [None, 0])

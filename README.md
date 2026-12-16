@@ -180,6 +180,9 @@ values take precedence. Compose passes the application settings below.
 | `WG_INTERFACE` | `wg0` | Exclusive WireGuard interface; container bootstrap creates or validates it. Linux interface name, at most 15 characters. |
 | `WG_SERVER_ADDRESS` | `10.13.13.1/24` | Usable IPv4 server address and pool prefix, `/16`–`/30`. Network, broadcast, and server addresses are unavailable to clients. |
 | `WG_LISTEN_PORT` | `51820` | Container WireGuard UDP listener, integer `1`–`65535`. |
+| `WG_MTU` | `1420` | Server WireGuard interface MTU in bytes (`576`–`9000`), applied at container bootstrap. |
+| `CLIENT_MTU` | `auto` | `auto` or empty leaves MTU selection to the client. A value of `576`–`9000` adds `MTU = …` to `[Interface]` in client configurations and templates. |
+| `WG_MSS_CLAMPING` | `true` | Clamp the advertised TCP MSS to the path MTU for connections forwarded between the VPN pool and egress interface. |
 | `WG_DATA_DIR` | `/config` | Persistent data directory; Compose mounts `./config` here. |
 | `WG_PSK_DEFAULT` | `true` | Use a unique PSK for new peers unless `use_psk` is specified. Changing this never rekeys existing peers. |
 | `CLIENT_DNS` | `1.1.1.1` | Single IPv4 DNS address included in client configurations. |
@@ -211,6 +214,18 @@ and established-return forwarding rules on every run. Missing rules are repaired
 without duplicates. Essential command failures prevent the API from starting;
 s6 can keep the container running while retrying the failed service, so use
 readiness and service logs to assess startup.
+
+Recreate the container after changing these settings. `WG_MTU` and `CLIENT_MTU`
+are independent. Existing client profiles stay as imported. To test a lower
+MTU on just one device, set `MTU = 1280` under `[Interface]` on that device,
+reconnect and repeat the failing transfer. Restore the original setting to
+compare results. No new peer or keys are needed.
+
+With `WG_MSS_CLAMPING=true`, bootstrap installs two `iptables` rules in
+`mangle/FORWARD` tagged `wireguard-api-mss`. They use `TCPMSS --clamp-mss-to-pmtu`
+on SYN and SYN-ACK packets. This requires kernel support for the target and
+affects new TCP connections only. It cannot compensate for a lower path MTU
+that the server does not see, or change UDP traffic such as QUIC.
 
 ### Persistent data
 
@@ -898,6 +913,31 @@ excluded. Per-peer labels are public keys. Unavailable observations are not
 reported as an empty healthy inventory: availability is `0`, peer count is
 `NaN`, and stale peer series are removed. Pending count is `-1` if unavailable.
 
+Each scrape also reads the current WireGuard interface MTU from sysfs and
+Linux network namespace counters from `/proc/net/snmp`:
+
+| Metric | Meaning |
+| --- | --- |
+| `wireguard_interface_mtu_bytes` | Observed server MTU, or `NaN` if unavailable. |
+| `wireguard_netns_stats_available` | `1` when all six counters are readable; otherwise `0`. Missing counters are omitted. |
+| `wireguard_netns_ipv4_forwarded_datagrams_total` | IPv4 datagrams forwarded. |
+| `wireguard_netns_ipv4_fragmentations_total` | IPv4 datagrams successfully fragmented. |
+| `wireguard_netns_ipv4_fragmentation_failures_total` | IPv4 datagrams that could not be fragmented. |
+| `wireguard_netns_ipv4_fragments_created_total` | Individual IPv4 fragments produced. |
+| `wireguard_netns_ipv4_reassembly_failures_total` | Failed IPv4 reassemblies. |
+| `wireguard_netns_tcp_retransmitted_segments_total` | TCP segments retransmitted by local sockets. |
+
+Counters cover the container's entire network namespace and reset when it
+is recreated. They cannot identify a peer. Forwarded client connections
+terminate elsewhere, so their TCP retransmissions must be measured at the
+client or destination. To correlate changes with an incident, graph these
+PromQL queries over the affected period:
+
+```promql
+increase(wireguard_netns_ipv4_fragmentation_failures_total[5m])
+increase(wireguard_netns_tcp_retransmitted_segments_total[5m])
+```
+
 ## Troubleshooting
 
 Run these commands from the Compose project directory on the Linux deployment
@@ -976,6 +1016,7 @@ probe succeeding does not verify your token; follow
      sysctl -n net.ipv4.ip_forward
      iptables -t nat -S POSTROUTING
      iptables -S FORWARD
+     iptables -t mangle -L FORWARD -n -v -x
    '
    ```
 
@@ -986,6 +1027,10 @@ probe succeeding does not verify your token; follow
    firewall rules. Verify the client's IPv4 full-tunnel route (`0.0.0.0/0`), then
    test an IPv4 destination and the configured `CLIENT_DNS` from the connected
    client to distinguish routing from DNS failure.
+5. If only large transfers stall, compare the fragmentation counters during
+   the transfer and try the [single-device MTU test](#configuration). With MSS
+   clamping enabled, both `wireguard-api-mss` rules should see packets on a
+   new TCP connection. A rule match does not imply that the MSS was reduced.
 
 Recovery is complete when readiness is `200`, server identity and client `/32`
 allocations match the saved inventory, and an existing client obtains a fresh
@@ -1188,7 +1233,8 @@ storage, without privileged networking.
   by the single-worker application factory.
 - `settings.py`, `models.py`, `errors.py`, `keys.py`, and `configuration.py`:
   validated settings/contracts, safe errors, canonical keys, and client rendering.
-- `health.py` / `metrics.py`: readiness and per-application Prometheus collectors.
+- `health.py` / `metrics.py` / `network_metrics.py`: readiness, per-application
+  Prometheus collectors, interface MTU and network namespace counters.
 - `stats.py`: VPN aggregation and counter rates; `cgroups.py`: current-cgroup CPU
   and memory; `system_info.py`: resource/runtime composition; `telemetry.py`:
   independent background samplers and freshness-bounded read caches.
@@ -1221,7 +1267,8 @@ The traffic smoke runner creates disposable server/client/target containers,
 networking, and a volume; checks authentication, `/v1` contracts, configuration
 templates, PSK activation/removal, probes and metrics; applies the API-returned
 PSK client configuration with `wg-quick`;
-checks a real WireGuard handshake, full-tunnel routing, configured DNS, and
+checks server/client MTUs, both TCP MSS rules, a real WireGuard handshake,
+full-tunnel routing, configured DNS, and
 tunneled HTTP traffic/NAT using a controlled DNS/HTTP target on a separate network;
 checks stats/rates and CPU/RAM inside a server limited to 0.5 CPU and 256 MiB;
 then recreates the server and verifies persistence, deletion, and preserved

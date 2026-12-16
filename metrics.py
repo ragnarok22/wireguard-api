@@ -12,6 +12,7 @@ from prometheus_client import (
 )
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from network_metrics import NetworkMetrics
 from wireguard import Snapshot
 
 _METHODS = frozenset(
@@ -23,8 +24,9 @@ _SKIPPED_PATHS = frozenset({"/metrics", "/livez", "/readyz"})
 class Metrics:
     """Own all collectors and serialize scrapes with request updates."""
 
-    def __init__(self) -> None:
+    def __init__(self, interface: str = "wg0") -> None:
         self.registry = CollectorRegistry()
+        self.registry.register(NetworkMetrics(interface))
         self._lock = Lock()
         self._peer_keys: set[str] = set()
         self._requests = Counter(

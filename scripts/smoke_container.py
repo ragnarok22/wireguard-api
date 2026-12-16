@@ -232,6 +232,10 @@ def smoke_test(image: str) -> None:
             "--env",
             "WG_INTERFACE=wgtest",
             "--env",
+            "WG_MTU=1380",
+            "--env",
+            "CLIENT_MTU=1280",
+            "--env",
             "WG_SERVER_ADDRESS=10.77.0.1/24",
             "--env",
             "WG_RECONCILE_INTERVAL=0.25",
@@ -387,6 +391,7 @@ def smoke_test(image: str) -> None:
         assert json.loads(request(path)[1])["public_key"] == public_key
         template = json.loads(request(f"{path}/config-template")[1])["config"]
         assert "[Interface]" in template and "[Peer]" in template
+        assert "MTU = 1280" in template.splitlines()
         assert psk not in template and "<YOUR_PRESHARED_KEY>" in template
 
         # A canonical deterministic slash-containing key must work via stable IDs.
@@ -408,6 +413,7 @@ def smoke_test(image: str) -> None:
         assert status == 200
         prepared = json.loads(content)
         assert "PresharedKey = " in prepared["client_config"]
+        assert "MTU = 1280" in prepared["client_config"].splitlines()
         assert psk not in prepared["client_config"]
         assert not json.loads(request(external_path)[1])["psk_enabled"]
         status, content = request(
@@ -430,6 +436,11 @@ def smoke_test(image: str) -> None:
             )
 
         wait_for(metrics_ready, "fresh available peer metrics")
+        metrics = request("/metrics", auth=None)[1]
+        assert "wireguard_interface_mtu_bytes 1380.0" in metrics
+        assert "wireguard_netns_stats_available 1.0" in metrics
+        for counter in ("ipv4_fragmentation_failures", "tcp_retransmitted_segments"):
+            assert f"# TYPE wireguard_netns_{counter}_total counter" in metrics
 
         def vpn_stats_ready() -> bool:
             status, content = request("/v1/stats")
@@ -494,6 +505,7 @@ def smoke_test(image: str) -> None:
                 raise
             route = command("exec", client, "ip", "route", "get", target_ip)
             assert "dev wgc" in route, "Egress must use the API's full-tunnel route"
+            assert command("exec", client, "cat", "/sys/class/net/wgc/mtu") == "1280"
             resolver = command("exec", client, "cat", "/etc/resolv.conf")
             assert f"nameserver {target_ip}" in resolver, "API DNS was not applied"
 
@@ -535,6 +547,17 @@ def smoke_test(image: str) -> None:
 
         wait_for(nat_traffic, "tunnel HTTP traffic and subnet-scoped NAT", 30)
         wait_for(dns_traffic, "API-configured DNS and HTTP by resolved hostname", 30)
+        rules = command(
+            "exec", name, "iptables", "-t", "mangle", "-L", "FORWARD", "-n", "-v", "-x"
+        )
+        matches = [
+            int(line.split()[0])
+            for line in rules.splitlines()
+            if "wireguard-api-mss" in line
+        ]
+        assert len(matches) == 2 and min(matches) > 0, (
+            "Both MSS rules must see TCP traffic"
+        )
 
         command(
             "exec",
@@ -640,8 +663,8 @@ def smoke_test(image: str) -> None:
         assert http_source(name, target_ip) == server_ip, "HTTP target must remain live"
         print(
             "API, limited-container resources, VPN rates, recreation, "
-            "PSK migration, PSK client config, handshake, DNS, tunnel NAT and "
-            "active revocation passed: "
+            "PSK migration, PSK client config, MTU, TCP MSS, handshake, DNS, "
+            "tunnel NAT and active revocation passed: "
             f"{image}"
         )
     except Exception:

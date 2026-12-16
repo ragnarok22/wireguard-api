@@ -4,10 +4,12 @@ import os
 import re
 from ipaddress import IPv4Address, IPv4Interface
 from pathlib import Path
-from typing import Self
+from typing import Annotated, Self
 
 from dotenv import load_dotenv
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
+
+Mtu = Annotated[int, Field(ge=576, le=9000)]
 
 
 def interface_name(value: str) -> str:
@@ -26,6 +28,9 @@ class Settings(BaseModel):
     interface: str = "wg0"
     server_address: IPv4Interface = IPv4Interface("10.13.13.1/24")
     listen_port: int = Field(default=51820, ge=1, le=65535)
+    mtu: Mtu = 1420
+    client_mtu: Mtu | None = None
+    mss_clamping: bool = True
     psk_default: bool = True
     data_dir: Path = Path("/config")
     dns: IPv4Address = IPv4Address("1.1.1.1")
@@ -52,6 +57,13 @@ class Settings(BaseModel):
     @classmethod
     def valid_egress(cls, value: str | None) -> str | None:
         return None if value is None else interface_name(value)
+
+    @field_validator("client_mtu", mode="before")
+    @classmethod
+    def automatic_client_mtu(cls, value: object) -> object:
+        if isinstance(value, str) and value.strip().lower() in ("", "auto"):
+            return None
+        return value
 
     @field_validator("server_address")
     @classmethod
@@ -100,6 +112,9 @@ class Settings(BaseModel):
             "interface": "WG_INTERFACE",
             "server_address": "WG_SERVER_ADDRESS",
             "listen_port": "WG_LISTEN_PORT",
+            "mtu": "WG_MTU",
+            "client_mtu": "CLIENT_MTU",
+            "mss_clamping": "WG_MSS_CLAMPING",
             "psk_default": "WG_PSK_DEFAULT",
             "data_dir": "WG_DATA_DIR",
             "dns": "CLIENT_DNS",

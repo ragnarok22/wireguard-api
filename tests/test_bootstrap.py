@@ -20,6 +20,7 @@ OTHER = base64.b64encode(bytes(range(64, 96))).decode()
 class Host:
     def __init__(self):
         self.exists = False
+        self.mtu = None
         self.kind = "wireguard"
         self.addresses = []
         self.public_key = "(none)"
@@ -85,14 +86,18 @@ class Host:
         elif command == ["sysctl", "-w", "net.ipv4.ip_forward=1"]:
             self.forward = "1"
         elif command[0] == "iptables":
-            rule = tuple(arg for arg in command if arg not in ("-C", "-A"))
+            rule = tuple(arg for arg in command if arg not in ("-C", "-A", "-D"))
             if "-C" in command and rule not in self.rules:
                 raise subprocess.CalledProcessError(1, command)
             if "-A" in command:
                 assert rule not in self.rules
                 self.rules.add(rule)
+            if "-D" in command:
+                self.rules.remove(rule)
         else:
-            assert command == ["ip", "link", "set", "up", "dev", "wgtest"]
+            assert command[:6] == ["ip", "link", "set", "dev", "wgtest", "mtu"]
+            assert command[7:] == ["up"]
+            self.mtu = int(command[6])
         return subprocess.CompletedProcess(command, 0, stdout=output, stderr="")
 
 
@@ -102,6 +107,8 @@ def setup(tmp_path, monkeypatch):
         interface="wgtest",
         server_address=IPv4Interface("10.77.0.1/24"),
         listen_port=51900,
+        mtu=1420,
+        mss_clamping=True,
         data_dir=tmp_path,
         egress_interface=None,
         command_timeout=0.25,
@@ -118,7 +125,8 @@ def test_bootstrap_repairs_without_duplicates_and_preserves_key(setup):
     assert key_file.read_text().strip() == PRIVATE
     assert key_file.stat().st_mode & 0o777 == 0o600
     assert host.public_key == PUBLIC
-    assert len(host.rules) == 3
+    assert host.mtu == 1420
+    assert len(host.rules) == 5
     assert any(
         "-s 10.77.0.0/24 -o ens5 -j MASQUERADE" in " ".join(rule) for rule in host.rules
     )
@@ -133,12 +141,39 @@ def test_bootstrap_repairs_without_duplicates_and_preserves_key(setup):
     )
     first_calls = len(host.calls)
     bootstrap(settings)
-    assert len(host.rules) == 3
+    assert len(host.rules) == 5
     assert ["wg", "genkey"] not in [call[0] for call in host.calls[first_calls:]]
     assert key_file.read_text().strip() == PRIVATE
     host.rules.clear()
     bootstrap(settings)
+    assert len(host.rules) == 5
+
+
+def test_mss_clamps_both_syn_directions_and_only_removes_owned_rules(setup):
+    settings, host = setup
+    settings.mss_clamping = False
+    bootstrap(settings)
     assert len(host.rules) == 3
+    assert not any("TCPMSS" in rule for rule in host.rules)
+    host.rules.add(("unrelated", "TCPMSS"))
+    original = host.rules.copy()
+    settings.mss_clamping = True
+    settings.mtu = 1280
+    bootstrap(settings)
+    assert host.mtu == 1280
+    added = host.rules - original
+    assert len(added) == 2
+    assert all(
+        "-t mangle FORWARD" in " ".join(rule)
+        and "-p tcp --tcp-flags SYN,RST SYN" in " ".join(rule)
+        and "wireguard-api-mss -j TCPMSS --clamp-mss-to-pmtu" in " ".join(rule)
+        for rule in added
+    )
+    for path in ("-i wgtest -o ens5 -s", "-i ens5 -o wgtest -d"):
+        assert any(f"{path} 10.77.0.0/24" in " ".join(rule) for rule in added)
+    settings.mss_clamping = False
+    bootstrap(settings)
+    assert host.rules == original
 
 
 def test_existing_key_permission_repair_and_explicit_egress(setup):
@@ -238,7 +273,7 @@ def test_stage_failure_is_safe_and_recoverable(setup, prefix):
     assert error.value.__cause__ is None
     host.fail = None
     bootstrap(settings)
-    assert host.public_key == PUBLIC and len(host.rules) == 3
+    assert host.public_key == PUBLIC and len(host.rules) == 5
 
 
 @pytest.mark.parametrize(

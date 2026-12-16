@@ -58,7 +58,7 @@ source = [
     "api", "routes", "health", "metrics", "wireguard", "storage", "storage_lock",
     "legacy", "settings", "models", "service", "errors", "keys", "configuration",
     "version", "bootstrap", "scripts.release_metadata",
-    "stats", "cgroups", "system_info", "telemetry", "psk",
+    "stats", "cgroups", "system_info", "telemetry", "psk", "network_metrics",
 ]
 
 [tool.coverage.report]

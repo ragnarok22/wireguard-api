@@ -60,7 +60,7 @@ def create_app(
             WireGuard(configured.interface, configured.command_timeout),
         )
     node = service
-    collector = Metrics()
+    collector = Metrics(configured.interface)
     sampler = telemetry or Telemetry(node)
 
     @asynccontextmanager

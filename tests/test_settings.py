@@ -27,6 +27,8 @@ def test_defaults_secrets_and_immutability() -> None:
     assert settings.dns == IPv4Address("1.1.1.1")
     assert settings.data_dir == Path("/config")
     assert settings.egress_interface is None
+    assert settings.mtu == 1420 and settings.client_mtu is None
+    assert settings.mss_clamping is True
     with pytest.raises(ValidationError, match="frozen"):
         settings.interface = "wg1"
 
@@ -184,6 +186,13 @@ def test_reject_unusable_server_pool(address: str) -> None:
     [
         ("listen_port", 0),
         ("listen_port", 65536),
+        ("mtu", 575),
+        ("mtu", 9001),
+        ("mtu", "auto"),
+        ("client_mtu", 575),
+        ("client_mtu", 9001),
+        ("client_mtu", "1280\nDNS = 1.1.1.1"),
+        ("mss_clamping", "sometimes"),
         ("command_timeout", 0),
         ("command_timeout", 61),
         ("reconcile_interval", 0),
@@ -199,6 +208,12 @@ def test_reject_unusable_server_pool(address: str) -> None:
 def test_reject_invalid_limits_and_unknown_fields(field: str, value: object) -> None:
     with pytest.raises(ValidationError):
         configured(**{field: value})
+
+
+@pytest.mark.parametrize("value", ["", "auto", " AUTO "])
+def test_auto_client_mtu_is_independent_of_server_mtu(value: str) -> None:
+    settings = configured(mtu=1280, client_mtu=value)
+    assert settings.mtu == 1280 and settings.client_mtu is None
 
 
 def test_valid_limit_boundaries_and_data_directory(tmp_path: Path) -> None:
@@ -223,6 +238,9 @@ def test_load_environment_explicitly(
         "WG_INTERFACE": "wg1",
         "WG_SERVER_ADDRESS": "10.4.0.1/16",
         "WG_LISTEN_PORT": "443",
+        "WG_MTU": "1380",
+        "CLIENT_MTU": "1280",
+        "WG_MSS_CLAMPING": "false",
         "WG_PSK_DEFAULT": "false",
         "WG_DATA_DIR": str(tmp_path),
         "CLIENT_DNS": "9.9.9.9",
@@ -239,6 +257,8 @@ def test_load_environment_explicitly(
     assert loaded.interface == "wg1"
     assert loaded.server_address == IPv4Interface("10.4.0.1/16")
     assert loaded.listen_port == 443
+    assert loaded.mtu == 1380 and loaded.client_mtu == 1280
+    assert loaded.mss_clamping is False
     assert not loaded.psk_default
     assert loaded.data_dir == tmp_path
     assert loaded.dns == IPv4Address("9.9.9.9")
