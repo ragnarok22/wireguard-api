@@ -24,12 +24,12 @@
 - `make run`: Start `uvicorn api:create_app --factory` at `http://127.0.0.1:8008` with reload. This does not bootstrap networking: require validated settings, writable storage, and an existing correctly configured WireGuard interface owned exclusively by this node.
 - `make lint` / `make format-check`: Ruff lint and formatting validation.
 - `make format`: Ruff formatting and automatic fixes.
-- `make typecheck`: Strict mypy checks for application modules.
-- `make test` / `make coverage`: Unit tests and branch coverage with XML output; all application statements and branches must meet the 100% coverage floor. Keep mypy/coverage module lists aligned with refactors and added helpers, including release metadata.
+- `make typecheck`: Ruff checks required annotations and ty checks types with all rules enabled for root Python modules and `scripts/release_metadata.py`.
+- `make test` / `make coverage`: Unit tests and branch coverage with XML output; all application statements and branches must meet the 100% coverage floor. Keep the type-checking and coverage scopes aligned with refactors and added helpers, including release metadata.
 - `make check`: Lint, formatting, types, and tests.
 - `make deployment-check`: Validate `service_run` shell syntax, required Compose interpolation, and `docker build --check .`.
 - `make bootstrap-check IMAGE=wireguard-api:smoke`: Verify default bootstrap, authentication rejection/rotation, private key permissions/cleanup and essential-command failure recovery with disposable containers/volumes; requires Docker Compose and host WireGuard support.
-- For an older installed uv binary, pass `UV="uv tool run --from uv==0.12.23 uv"` to make.
+- To use the same uv version as CI and Docker, pass `UV="uv tool run --from uv==0.13.16 uv"` to make.
 - Container flow: Set a strong `API_TOKEN` and real `SERVER_ENDPOINT`, then `docker compose up -d --build`. Example endpoint `node.example.org:51820` must be replaced with the deployment's reachable hostname/IP; `vpn.example.com` is intentionally rejected.
 - Container verification: `make deployment-check`, `docker build -t wireguard-api:smoke .`, then `python3 scripts/smoke_container.py wireguard-api:smoke`. The smoke runner needs Python 3.10+ and Docker with host WireGuard support.
 - `make lifecycle-check IMAGE=wireguard-api:smoke PREVIOUS_IMAGE=wireguard-api:baseline-0.4.2`: verify upgrades/restoration/rollback with both images present on the same architecture. amd64 CI uses the pinned published v0.4.2 digest; arm64 rebuilds its exact release source. Preserve full stopped-service checkpoints and use pre-upgrade data plus the previous image for legacy rollback, never stale migrated JSON.

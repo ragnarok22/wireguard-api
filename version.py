@@ -3,6 +3,12 @@
 import tomllib
 from pathlib import Path
 
-VERSION: str = tomllib.loads(Path(__file__).with_name("pyproject.toml").read_text())[
-    "project"
-]["version"]
+
+def read_project_version(path: Path) -> str:
+    version = tomllib.loads(path.read_text())["project"]["version"]
+    if not isinstance(version, str):
+        raise ValueError("project.version must be a string")
+    return version
+
+
+VERSION = read_project_version(Path(__file__).with_name("pyproject.toml"))

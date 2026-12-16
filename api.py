@@ -2,7 +2,7 @@
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -64,7 +64,7 @@ def create_app(
     sampler = telemetry or Telemetry(node)
 
     @asynccontextmanager
-    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         await run_in_threadpool(node.initialize)
         await run_in_threadpool(sampler.sample_system)
         await run_in_threadpool(sampler.sample_vpn)

@@ -4,7 +4,7 @@ import fcntl
 import os
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -21,7 +21,7 @@ class StorageLock:
         self._depth = 0
 
     @contextmanager
-    def acquire(self) -> Iterator[None]:
+    def acquire(self) -> Generator[None]:
         """Keep the flock inode stable; closing the descriptor releases the lock."""
         deadline = time.monotonic() + self.timeout
         if not self._thread_lock.acquire(timeout=self.timeout):

@@ -38,23 +38,18 @@ dev = [
     "pytest>=9.2.0,<10",
     "httpx2>=2.18.1,<3",
     "pytest-cov>=7.1.0,<8",
-    "mypy>=2.5.0,<3",
+    "ty>=1.4.0,<2",
 ]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
 
-[tool.mypy]
-python_version = "3.14"
-files = [
-    "api.py", "routes.py", "health.py", "metrics.py", "wireguard.py", "storage.py",
-    "storage_lock.py", "legacy.py", "settings.py", "models.py", "service.py",
-    "errors.py", "keys.py", "configuration.py", "version.py", "bootstrap.py",
-    "scripts/release_metadata.py",
-    "stats.py", "cgroups.py", "system_info.py", "telemetry.py",
-]
-strict = true
+[tool.ty.src]
+include = ["*.py", "scripts/release_metadata.py"]
+
+[tool.ty.rules]
+all = "error"
 
 [tool.coverage.run]
 branch = true

@@ -10,7 +10,7 @@ import os
 import re
 import sqlite3
 import time
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, fields
 from pathlib import Path
@@ -111,7 +111,7 @@ class Store:
     @contextmanager
     def _connection(
         self, *, write: bool = False, initialize: bool = False
-    ) -> Iterator[sqlite3.Connection]:
+    ) -> Generator[sqlite3.Connection]:
         try:
             if initialize:
                 self._secure_database()

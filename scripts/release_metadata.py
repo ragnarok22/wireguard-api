@@ -14,9 +14,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-import tomllib
-
-from version import VERSION
+from version import VERSION, read_project_version
 
 _NUMBER = r"(?:0|[1-9][0-9]*)"
 _PRERELEASE_ID = rf"(?:{_NUMBER}|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)"
@@ -90,9 +88,7 @@ def generate_metadata(
 
 
 def main() -> None:
-    project_version = tomllib.loads(Path("pyproject.toml").read_text())["project"][
-        "version"
-    ]
+    project_version = read_project_version(Path("pyproject.toml"))
     tags = subprocess.run(
         ["git", "tag", "--list"],
         check=True,
@@ -113,9 +109,10 @@ def release_notes(changelog: str, version: str) -> str:
         changelog,
         re.M | re.S,
     )
-    if match is None or not match[1].strip():
+    notes = str.strip(match[1]) if match else ""
+    if not notes:
         raise ValueError(f"Missing release notes for {version}")
-    return match[1].strip()
+    return notes
 
 
 if __name__ == "__main__":

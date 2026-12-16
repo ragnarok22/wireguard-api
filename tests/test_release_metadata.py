@@ -166,6 +166,13 @@ def test_main_fails_without_writing_outputs(tmp_path, monkeypatch, capsys):
     assert capsys.readouterr().out == ""
 
 
+def test_release_rejects_non_string_project_version(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "pyproject.toml").write_text("[project]\nversion = 1.0\n")
+    with pytest.raises(ValueError, match="project.version must be a string"):
+        release_metadata.main()
+
+
 def test_module_entrypoint_from_repository_root(monkeypatch, capsys):
     import version
 

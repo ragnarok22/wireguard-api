@@ -1052,10 +1052,12 @@ pool, or plan an explicit allocation/client-configuration migration.
 
 ## Development
 
-This project uses [uv](https://github.com/astral-sh/uv) for dependency management
-and requires Python 3.14+, uv 0.12.23+, and make. uv can download the interpreter
-pinned in `.python-version`. For an older uv binary, pass
-`UV="uv tool run --from uv==0.12.23 uv"` to make.
+This project uses [uv](https://github.com/astral-sh/uv) for dependencies,
+[Ruff](https://docs.astral.sh/ruff/) for linting and formatting, and
+[ty](https://docs.astral.sh/ty/) for type checking. Development requires
+Python 3.14+, uv 0.12.23+, and make. uv can download the interpreter pinned in
+`.python-version`. To use the same uv version as CI and Docker, pass
+`UV="uv tool run --from uv==0.13.16 uv"` to make.
 
 ```bash
 make install       # Sync the committed lockfile
@@ -1063,7 +1065,7 @@ make run           # Run api:create_app with --factory and reload on 127.0.0.1:8
 make lint          # Check Python with Ruff
 make format        # Format Python and apply Ruff fixes
 make format-check  # Check formatting without editing files
-make typecheck     # Strict mypy checks on application modules
+make typecheck     # Check required annotations with Ruff and types with ty
 make test          # Run pytest
 make coverage      # Run branch coverage; also writes coverage.xml
 make check         # Lint, formatting, types, and tests
@@ -1078,9 +1080,10 @@ to manage it. Its inventory is exclusively managed by the database.
 The coverage floor is **100% of statements and branches** across the application
 modules listed in `pyproject.toml`: composition/routes, service, storage/locking/
 migration, adapter/bootstrap, settings/models/errors/keys/configuration/version,
-health/metrics, stats/cgroups/system_info/telemetry, and release metadata. Keep
-typing and coverage module lists aligned when adding helpers. Unit tests use fake
-WireGuard backends and temporary storage, without privileged networking.
+health/metrics, stats/cgroups/system_info/telemetry, and release metadata. Type
+checks cover root Python modules and `scripts/release_metadata.py`. Keep coverage
+aligned when adding helpers. Unit tests use fake WireGuard backends and temporary
+storage, without privileged networking.
 
 ### Module responsibilities
 

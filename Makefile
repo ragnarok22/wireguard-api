@@ -18,7 +18,8 @@ lint:
 	$(UV) run --locked ruff check .
 
 typecheck:
-	$(UV) run --locked mypy
+	$(UV) run --locked ruff check --select ANN *.py scripts/release_metadata.py
+	$(UV) run --locked ty check
 
 run:
 	$(UV) run --locked uvicorn api:create_app --factory --host 127.0.0.1 --port 8008 --reload

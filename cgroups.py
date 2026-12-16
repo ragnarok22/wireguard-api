@@ -106,8 +106,8 @@ class CgroupReader:
         self, source: Source, locations: dict[str, tuple[Path, Path]]
     ) -> CpuReading:
         capacities: list[float] = []
-        affinity = os.process_cpu_count()
-        if affinity is not None and affinity > 0:
+        affinity = os.process_cpu_count() or 0
+        if affinity > 0:
             capacities.append(float(affinity))
         if source == "cgroup_v2":
             location = locations["unified"]
