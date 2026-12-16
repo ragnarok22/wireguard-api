@@ -4,6 +4,29 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-16
+
+### Added
+- Per-peer WireGuard preshared keys (PSKs), encrypted at rest with AES-256-GCM.
+  Prepare and activate a PSK separately to migrate an existing peer without
+  changing its address, identity or private key.
+- Configurable server and client MTU (`WG_MTU=1420`, `CLIENT_MTU=auto`) and
+  TCP MSS clamping in both forwarding directions (`WG_MSS_CLAMPING=true`).
+- Prometheus metrics for interface MTU, IPv4 forwarding, fragmentation and
+  reassembly, and TCP retransmissions from local sockets.
+
+### Changed
+- Updated dependencies and replaced mypy with ty and Ruff annotation checks.
+
+### Upgrade and recovery
+- New peers use PSKs by default. Save the first `client_config` in both key
+  modes. Use `use_psk: false` per peer or `WG_PSK_DEFAULT=false` for integrations
+  that still build profiles from templates. Existing peers keep working without PSKs.
+- Stop the service and back up the full data directory before the automatic
+  SQLite v1 to v2 migration. Keep `psk_master.key` with the database in encrypted
+  backups. Rollback requires the previous image and pre-upgrade backup.
+- The default MSS rules require kernel support for the iptables TCPMSS target.
+
 ## [1.0.0-rc.1] - 2026-10-08
 
 Evaluation candidate for the first stable 1.0.0 release. The application contract
