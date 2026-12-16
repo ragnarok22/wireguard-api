@@ -16,6 +16,8 @@ from models import (
     PeerCreate,
     PeerPage,
     PeerView,
+    PskActivation,
+    PskPreparation,
     ServerView,
     SystemInfo,
     VpnStats,
@@ -110,6 +112,46 @@ def build_router(service: PeerService, telemetry: Telemetry) -> APIRouter:
     )
     def template(peer_id: UUID) -> ConfigTemplate:
         return ConfigTemplate(config=service.template(str(peer_id)))
+
+    @router.post(
+        "/peers/{peer_id}/psk/prepare", response_model=PskPreparation, tags=["peers"]
+    )
+    def prepare_psk(peer_id: UUID, response: Response) -> PskPreparation:
+        """Return a one-time client configuration without changing the tunnel."""
+        response.headers["Cache-Control"] = "no-store"
+        return service.prepare_psk(str(peer_id))
+
+    def change_psk(
+        peer_id: UUID, preparation_id: UUID | None, response: Response
+    ) -> PeerView:
+        peer = service.change_psk(str(peer_id), preparation_id)
+        if not peer.applied:
+            response.status_code = 202
+            response.headers["Location"] = f"/v1/peers/{peer_id}"
+            response.headers["Retry-After"] = "5"
+        return peer
+
+    @router.put(
+        "/peers/{peer_id}/psk",
+        response_model=PeerView,
+        responses={202: {"model": PeerView}},
+        tags=["peers"],
+    )
+    def activate_psk(
+        peer_id: UUID, body: PskActivation, response: Response
+    ) -> PeerView:
+        """Apply a previously prepared PSK. Poll the peer if pending."""
+        return change_psk(peer_id, body.preparation_id, response)
+
+    @router.delete(
+        "/peers/{peer_id}/psk",
+        response_model=PeerView,
+        responses={202: {"model": PeerView}},
+        tags=["peers"],
+    )
+    def disable_psk(peer_id: UUID, response: Response) -> PeerView:
+        """Discard a preparation or remove the active PSK. Poll the peer if pending."""
+        return change_psk(peer_id, None, response)
 
     @router.get("/server", response_model=ServerView, tags=["server"])
     def server() -> ServerView:

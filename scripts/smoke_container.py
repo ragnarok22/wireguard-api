@@ -373,20 +373,51 @@ def smoke_test(image: str) -> None:
         assert (
             generated["client_config"] and "[Interface]" in generated["client_config"]
         )
+        assert peer["psk_enabled"]
+        psk = next(
+            line.removeprefix("PresharedKey = ")
+            for line in generated["client_config"].splitlines()
+            if line.startswith("PresharedKey = ")
+        )
+        assert len(base64.b64decode(psk, validate=True)) == 32
+        assert (
+            command("exec", name, "stat", "-c", "%a", "/config/psk_master.key") == "600"
+        )
         path = f"/v1/peers/{peer['id']}"
         assert json.loads(request(path)[1])["public_key"] == public_key
         template = json.loads(request(f"{path}/config-template")[1])["config"]
         assert "[Interface]" in template and "[Peer]" in template
+        assert psk not in template and "<YOUR_PRESHARED_KEY>" in template
 
         # A canonical deterministic slash-containing key must work via stable IDs.
         slash_key = base64.b64encode(bytes([255]) * 32).decode()
         external = create(
-            {"key_mode": "external", "public_key": slash_key, "address": "10.77.0.9"}
+            {
+                "key_mode": "external",
+                "public_key": slash_key,
+                "address": "10.77.0.9",
+                "use_psk": False,
+            }
         )
         assert external["private_key"] is None and external["client_config"] is None
         external_path = f"/v1/peers/{external['peer']['id']}"
         assert json.loads(request(external_path)[1])["public_key"] == slash_key
         assert request(f"{external_path}/config-template")[0] == 200
+        psk_path = f"{external_path}/psk"
+        status, content = request(f"{psk_path}/prepare", "POST")
+        assert status == 200
+        prepared = json.loads(content)
+        assert "PresharedKey = " in prepared["client_config"]
+        assert psk not in prepared["client_config"]
+        assert not json.loads(request(external_path)[1])["psk_enabled"]
+        status, content = request(
+            psk_path, "PUT", {"preparation_id": prepared["preparation_id"]}
+        )
+        assert status == 200 and json.loads(content)["applied"]
+        assert json.loads(request(external_path)[1])["psk_enabled"]
+        status, content = request(psk_path, "DELETE")
+        assert status == 200 and json.loads(content)["applied"]
+        assert not json.loads(content)["psk_enabled"]
         status, content = request("/v1/peers")
         assert status == 200 and len(json.loads(content)["items"]) == 2
 
@@ -457,7 +488,7 @@ def smoke_test(image: str) -> None:
                 )
             except DockerCommandError:
                 details = command("exec", client, "cat", "/tmp/wg-quick.log")
-                for secret in (private_key, public_key, server_key, token):
+                for secret in (private_key, public_key, server_key, psk, token):
                     details = details.replace(secret, "<redacted>")
                 print(f"Client setup failed:\n{details}", file=sys.stderr)
                 raise
@@ -561,6 +592,7 @@ def smoke_test(image: str) -> None:
         assert json.loads(request("/v1/server")[1])["public_key"] == server_key
         status, content = request("/v1/peers")
         restored = json.loads(content)["items"]
+        assert psk not in content and restored[0]["psk_enabled"]
         assert status == 200 and {item["public_key"] for item in restored} == {
             public_key
         }
@@ -608,7 +640,7 @@ def smoke_test(image: str) -> None:
         assert http_source(name, target_ip) == server_ip, "HTTP target must remain live"
         print(
             "API, limited-container resources, VPN rates, recreation, "
-            "API client config, handshake, DNS, tunnel NAT and "
+            "PSK migration, PSK client config, handshake, DNS, tunnel NAT and "
             "active revocation passed: "
             f"{image}"
         )

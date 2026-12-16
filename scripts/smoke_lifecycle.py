@@ -312,7 +312,12 @@ class LifecycleSmoke:
             self.command("exec", self.server, "wg", "show", "wg0", "peers").splitlines()
         )
         assert kernel == set(expected), "Kernel inventory differs from desired state"
-        for filename in ("server_private.key", "bootstrap.json", "peers.sqlite3"):
+        for filename in (
+            "server_private.key",
+            "psk_master.key",
+            "bootstrap.json",
+            "peers.sqlite3",
+        ):
             mode = self.command(
                 "exec", self.server, "stat", "-c", "%a", f"/config/{filename}"
             )
@@ -444,6 +449,7 @@ class LifecycleSmoke:
         self.start(self.candidate, self.original)
         migrated = self.peers()
         assert len(migrated) == 1 and migrated[0]["public_key"] == self.active_key
+        assert not migrated[0]["psk_enabled"]
         assert migrated[0]["address"] + "/32" == active["allowed_ips"][0]
         assert (
             json.loads(self.request("/v1/server")[1])["public_key"] == self.server_key
@@ -550,7 +556,7 @@ class LifecycleSmoke:
             "-c",
             "import sqlite3; "
             "db = sqlite3.connect('/source/peers.sqlite3'); "
-            "db.execute('UPDATE metadata SET version = 2'); db.commit(); db.close()",
+            "db.execute('UPDATE metadata SET version = 99'); db.commit(); db.close()",
         )
         incompatible = self.snapshot(self.restored)
         self.start(self.candidate, self.restored, ready=False)

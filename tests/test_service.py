@@ -19,6 +19,7 @@ from errors import (
     WireGuardError,
 )
 from models import CreateResult, PeerCreate
+from psk import psk_digest
 from service import PeerService
 from settings import Settings
 from storage import Store
@@ -39,6 +40,8 @@ class FakeWireGuard(WireGuard):
         self.peers: dict[str, PeerStats] = {}
         self.server_key = key(1)
         self.generated = 0
+        self.generated_psks = 0
+        self.psks: dict[str, bytes] = {}
         self.observations = 0
         self.events: list[tuple[str, str]] = []
         self.fail_observe = False
@@ -54,13 +57,17 @@ class FakeWireGuard(WireGuard):
         self.observations += 1
         if self.fail_observe:
             raise WireGuardError("Private subprocess detail must not be persisted")
-        return Snapshot(self.server_key, dict(self.peers))
+        return Snapshot(self.server_key, dict(self.peers), dict(self.psks))
 
     def gen_keys(self) -> tuple[str, str]:
         self.generated += 1
         return key(1000 + self.generated), key(2000 + self.generated)
 
-    def add_peer(self, public_key: str, address: str) -> None:
+    def gen_psk(self) -> str:
+        self.generated_psks += 1
+        return key(3000 + self.generated_psks)
+
+    def add_peer(self, public_key: str, address: str, psk: str | None = None) -> None:
         self.events.append(("add", public_key))
         if self.before_add is not None:
             self.before_add(public_key, address)
@@ -68,6 +75,10 @@ class FakeWireGuard(WireGuard):
             raise WireGuardError("secret-key-and-stderr")
         if not self.noop_add:
             self.peers[public_key] = stats(public_key, address)
+            if psk is not None:
+                self.psks[public_key] = psk_digest(psk)
+            else:
+                self.psks.pop(public_key, None)
         if self.after_add is not None:
             self.after_add()
 
@@ -79,6 +90,7 @@ class FakeWireGuard(WireGuard):
             raise WireGuardError("secret-key-and-stderr")
         if not self.noop_remove:
             self.peers.pop(public_key, None)
+            self.psks.pop(public_key, None)
 
 
 @pytest.fixture
@@ -333,7 +345,13 @@ def test_idempotency_replay_mismatch_and_revocation(node: PeerService) -> None:
 
 
 def test_external_key_explicit_address_and_duplicate_key(node: PeerService) -> None:
-    result = create(node, key_mode="external", public_key=key(10), address="10.13.13.5")
+    result = create(
+        node,
+        key_mode="external",
+        public_key=key(10),
+        address="10.13.13.5",
+        use_psk=False,
+    )
     assert result.peer.address == "10.13.13.5"
     assert result.peer.public_key == key(10)
     assert result.private_key is None and result.client_config is None

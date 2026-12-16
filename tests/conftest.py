@@ -7,6 +7,7 @@ import pytest
 from pydantic import SecretStr
 
 from errors import WireGuardError
+from psk import psk_digest
 from service import PeerService
 from settings import Settings
 from storage import Store
@@ -22,6 +23,8 @@ class HTTPWireGuard(WireGuard):
         super().__init__()
         self.peers: dict[str, PeerStats] = {}
         self.generated = 0
+        self.generated_psks = 0
+        self.psks: dict[str, str] = {}
         self.events: list[tuple[str, str]] = []
         self.fail_observe = False
         self.fail_add = False
@@ -30,16 +33,28 @@ class HTTPWireGuard(WireGuard):
     def snapshot(self) -> Snapshot:
         if self.fail_observe:
             raise WireGuardError("WireGuard observation unavailable")
-        return Snapshot(public_key(1), dict(self.peers))
+        return Snapshot(
+            public_key(1),
+            dict(self.peers),
+            {key: psk_digest(value) for key, value in self.psks.items()},
+        )
 
     def gen_keys(self) -> tuple[str, str]:
         self.generated += 1
         return public_key(1000 + self.generated), public_key(2000 + self.generated)
 
-    def add_peer(self, public_key: str, address: str) -> None:
+    def gen_psk(self) -> str:
+        self.generated_psks += 1
+        return public_key(3000 + self.generated_psks)
+
+    def add_peer(self, public_key: str, address: str, psk: str | None = None) -> None:
         self.events.append(("add", public_key))
         if self.fail_add:
             raise WireGuardError("Private subprocess diagnostic")
+        if psk is None:
+            self.psks.pop(public_key, None)
+        else:
+            self.psks[public_key] = psk
         self.peers[public_key] = PeerStats(
             public_key, (address,), "192.0.2.1:4567", 123, 100, 200, 25
         )
@@ -49,6 +64,7 @@ class HTTPWireGuard(WireGuard):
         if self.fail_remove:
             raise WireGuardError("Private subprocess diagnostic")
         self.peers.pop(public_key, None)
+        self.psks.pop(public_key, None)
 
 
 @pytest.fixture

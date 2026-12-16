@@ -4,8 +4,13 @@ from settings import Settings
 
 
 def client_config(
-    settings: Settings, address: str, server_key: str, private_key: str
+    settings: Settings,
+    address: str,
+    server_key: str,
+    private_key: str,
+    psk: str | None = None,
 ) -> str:
+    psk_line = "" if psk is None else f"PresharedKey = {psk}\n"
     return (
         "[Interface]\n"
         f"PrivateKey = {private_key}\n"
@@ -13,6 +18,7 @@ def client_config(
         f"DNS = {settings.dns}\n\n"
         "[Peer]\n"
         f"PublicKey = {server_key}\n"
+        f"{psk_line}"
         f"Endpoint = {settings.server_endpoint}\n"
         "AllowedIPs = 0.0.0.0/0\n"
         "PersistentKeepalive = 25\n"

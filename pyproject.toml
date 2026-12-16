@@ -8,6 +8,7 @@ authors = [
 ]
 requires-python = ">=3.14"
 dependencies = [
+    "cryptography>=51.0.1,<52",
     "fastapi>=0.168.1,<0.169",
     "uvicorn[standard]>=0.58.0,<0.59",
     "python-dotenv>=1.2.4,<2",
@@ -57,7 +58,7 @@ source = [
     "api", "routes", "health", "metrics", "wireguard", "storage", "storage_lock",
     "legacy", "settings", "models", "service", "errors", "keys", "configuration",
     "version", "bootstrap", "scripts.release_metadata",
-    "stats", "cgroups", "system_info", "telemetry",
+    "stats", "cgroups", "system_info", "telemetry", "psk",
 ]
 
 [tool.coverage.report]

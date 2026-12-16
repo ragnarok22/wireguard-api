@@ -26,6 +26,7 @@ class Settings(BaseModel):
     interface: str = "wg0"
     server_address: IPv4Interface = IPv4Interface("10.13.13.1/24")
     listen_port: int = Field(default=51820, ge=1, le=65535)
+    psk_default: bool = True
     data_dir: Path = Path("/config")
     dns: IPv4Address = IPv4Address("1.1.1.1")
     egress_interface: str | None = None
@@ -99,6 +100,7 @@ class Settings(BaseModel):
             "interface": "WG_INTERFACE",
             "server_address": "WG_SERVER_ADDRESS",
             "listen_port": "WG_LISTEN_PORT",
+            "psk_default": "WG_PSK_DEFAULT",
             "data_dir": "WG_DATA_DIR",
             "dns": "CLIENT_DNS",
             "egress_interface": "WG_EGRESS_INTERFACE",

@@ -1,9 +1,18 @@
-"""Explicit public contracts: configuration and observations never contain PSKs."""
+"""Public contracts: only one-time client configurations carry secrets."""
 
 from ipaddress import IPv4Address
 from typing import Literal, Self
+from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, StrictStr, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictStr,
+    field_validator,
+    model_validator,
+)
 
 from keys import validate_key
 from storage import OperationRecord
@@ -16,6 +25,9 @@ class PeerCreate(BaseModel):
     key_mode: Literal["generated", "external"]
     public_key: StrictStr | None = None
     address: IPv4Address | None = None
+    use_psk: StrictBool = Field(
+        default=True, description="Omit to use WG_PSK_DEFAULT (normally true)."
+    )
 
     @field_validator("address", mode="before")
     @classmethod
@@ -43,6 +55,7 @@ class PeerView(BaseModel):
     state: Literal["pending", "active", "deleting"]
     created_at: float
     applied: bool
+    psk_enabled: bool
     observation: PeerStats | None
 
 
@@ -54,13 +67,24 @@ class PeerPage(BaseModel):
 class CreateResult(BaseModel):
     peer: PeerView
     operation: OperationRecord
-    private_key: str | None = None
-    client_config: str | None = None
+    private_key: str | None = Field(default=None, repr=False)
+    client_config: str | None = Field(default=None, repr=False)
     replayed: bool = False
 
 
 class ConfigTemplate(BaseModel):
     config: str
+
+
+class PskPreparation(BaseModel):
+    preparation_id: UUID
+    client_config: str = Field(repr=False)
+
+
+class PskActivation(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    preparation_id: UUID
 
 
 class ServerView(BaseModel):

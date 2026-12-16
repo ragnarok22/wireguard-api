@@ -53,6 +53,9 @@ def assert_error(response: Response, status: int, code: str) -> None:
         ("GET", f"/v1/peers/{uuid4()}"),
         ("DELETE", f"/v1/peers/{uuid4()}"),
         ("GET", f"/v1/peers/{uuid4()}/config-template"),
+        ("POST", f"/v1/peers/{uuid4()}/psk/prepare"),
+        ("PUT", f"/v1/peers/{uuid4()}/psk"),
+        ("DELETE", f"/v1/peers/{uuid4()}/psk"),
         ("GET", f"/v1/operations/{uuid4()}"),
         ("GET", "/v1/server"),
     ],
@@ -85,6 +88,9 @@ def test_management_requires_token_without_mutation(
         {"key_mode": "generated", "address": "10.13.14.2"},
         {"key_mode": "generated", "address": "2001:db8::1"},
         {"key_mode": "generated", "private_key": "submitted-secret"},
+        {"key_mode": "generated", "use_psk": "false"},
+        {"key_mode": "generated", "use_psk": 1},
+        {"key_mode": "generated", "use_psk": None},
     ],
 )
 def test_invalid_payload_never_generates_or_mutates(
@@ -170,11 +176,14 @@ def test_generated_creation_defaults_replay_and_one_time_credentials(
     peer, operation = body["peer"], body["operation"]
     assert peer["address"] == "10.13.13.2"
     assert peer["state"] == "active" and peer["applied"] is True
+    assert peer["psk_enabled"]
+    psk = http_kernel.psks[peer["public_key"]]
     assert operation["status"] == "complete" and operation["peer_id"] == peer["id"]
     assert body["private_key"] == public_key(1001)
     config = body["client_config"]
     for line in [
         f"PrivateKey = {body['private_key']}",
+        f"PresharedKey = {psk}",
         "Address = 10.13.13.2/32",
         "DNS = 1.1.1.1",
         "Endpoint = node.example.org:51820",
@@ -196,7 +205,8 @@ def test_generated_creation_defaults_replay_and_one_time_credentials(
         "private_key": None,
         "client_config": None,
     }
-    assert http_kernel.generated == 1 and http_kernel.events == events
+    assert http_kernel.generated == http_kernel.generated_psks == 1
+    assert http_kernel.events == events
     reads = [
         client.get(created.headers["Location"], headers=AUTH),
         client.get("/v1/peers", headers=AUTH),
@@ -206,10 +216,12 @@ def test_generated_creation_defaults_replay_and_one_time_credentials(
     for response in reads:
         assert response.status_code == 200
         assert body["private_key"] not in response.text
-        assert "preshared_key" not in response.text.lower()
-        assert "PresharedKey" not in response.text
+        assert '"preshared_key":' not in response.text.lower()
+        assert psk not in response.text
     assert "PrivateKey = <YOUR_PRIVATE_KEY>" in reads[-1].json()["config"]
+    assert "PresharedKey = <YOUR_PRESHARED_KEY>" in reads[-1].json()["config"]
     assert body["private_key"].encode() not in http_node.store.path.read_bytes()
+    assert psk.encode() not in http_node.store.path.read_bytes()
     conflict = client.post(
         "/v1/peers",
         headers=CREATE_HEADERS,
@@ -233,7 +245,11 @@ def test_external_slash_public_key_is_reachable_by_uuid_and_deletable(
     assert response.status_code == 201
     assert response.json()["peer"]["public_key"] == slash_key
     assert response.json()["private_key"] is None
-    assert response.json()["client_config"] is None
+    assert "PrivateKey = <YOUR_PRIVATE_KEY>" in response.json()["client_config"]
+    assert (
+        f"PresharedKey = {http_kernel.psks[slash_key]}"
+        in response.json()["client_config"]
+    )
     location = response.headers["Location"]
     assert slash_key not in location
     assert client.get(location, headers=AUTH).json() == response.json()["peer"]
@@ -442,6 +458,9 @@ def test_openapi_exact_response_models_and_error_schema(app: FastAPI) -> None:
         ("/v1/peers/{peer_id}", "get"): {"200": "PeerView"},
         ("/v1/peers/{peer_id}", "delete"): {"202": "OperationRecord"},
         ("/v1/peers/{peer_id}/config-template", "get"): {"200": "ConfigTemplate"},
+        ("/v1/peers/{peer_id}/psk/prepare", "post"): {"200": "PskPreparation"},
+        ("/v1/peers/{peer_id}/psk", "put"): {"200": "PeerView", "202": "PeerView"},
+        ("/v1/peers/{peer_id}/psk", "delete"): {"200": "PeerView", "202": "PeerView"},
         ("/v1/operations/{operation_id}", "get"): {"200": "OperationRecord"},
         ("/v1/server", "get"): {"200": "ServerView"},
         ("/readyz", "get"): {"200": "ReadinessStatus", "503": "ReadinessStatus"},

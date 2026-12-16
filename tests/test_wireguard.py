@@ -7,6 +7,7 @@ from unittest.mock import Mock, call
 import pytest
 
 from errors import ControlPlaneError, WireGuardError
+from psk import psk_digest
 from wireguard import PeerStats, Snapshot, WireGuard
 
 SERVER_KEY = base64.b64encode(bytes(range(32))).decode("ascii")
@@ -77,7 +78,7 @@ def test_run_uses_bounded_argument_list_and_preserves_output(wg, run):
         subprocess.TimeoutExpired([PRIVATE_KEY], 1.25, output=PSK, stderr=PRIVATE_KEY),
     ],
 )
-@pytest.mark.parametrize("operation", ["snapshot", "list_peers", "gen_keys"])
+@pytest.mark.parametrize("operation", ["snapshot", "list_peers", "gen_keys", "gen_psk"])
 def test_failed_observation_is_not_a_successful_empty_inventory(
     wg, run, caplog, error, operation
 ):
@@ -107,6 +108,7 @@ def test_snapshot_is_typed_and_never_exports_private_or_preshared_keys(wg, run):
                 25,
             )
         },
+        {PEER_KEY: psk_digest(PSK)},
     )
     assert PRIVATE_KEY not in repr(asdict(snapshot))
     assert PSK not in repr(asdict(snapshot))
@@ -171,6 +173,8 @@ def test_malformed_dump_is_rejected_without_leaking_secrets(wg, run, caplog, dum
         (0, "bad-key="),
         (0, base64.b64encode(b"short").decode("ascii")),
         (0, PEER_KEY[:-2] + "9="),  # Noncanonical Base64 padding bits.
+        (1, "invalid"),
+        (1, base64.b64encode(bytes(32)).decode()),
         (2, ""),
         (3, ""),
         (3, "not-a-network"),
@@ -238,9 +242,43 @@ def test_add_and_remove_peer_use_validated_arguments(wg, run):
     assert wg.add_peer(OTHER_KEY, "10.0.0.2/32") is None
     assert wg.remove_peer(PEER_KEY) is None
     assert [c.args[0] for c in run.call_args_list] == [
-        ["wg", "set", "wg-test", "peer", OTHER_KEY, "allowed-ips", "10.0.0.2/32"],
+        [
+            "wg",
+            "set",
+            "wg-test",
+            "peer",
+            OTHER_KEY,
+            "preshared-key",
+            "/dev/null",
+            "allowed-ips",
+            "10.0.0.2/32",
+        ],
         ["wg", "set", "wg-test", "peer", PEER_KEY, "remove"],
     ]
+
+
+def test_psk_generation_and_application_use_stdin(wg, run):
+    run.return_value.stdout = PSK + "\n"
+    assert wg.gen_psk() == PSK
+    assert run.call_args.args[0] == ["wg", "genpsk"]
+    wg.add_peer(PEER_KEY, "10.0.0.2/32", PSK)
+    assert run.call_args.args[0] == [
+        "wg",
+        "set",
+        "wg-test",
+        "peer",
+        PEER_KEY,
+        "preshared-key",
+        "/dev/stdin",
+        "allowed-ips",
+        "10.0.0.2/32",
+    ]
+    assert run.call_args.kwargs["input"] == PSK + "\n"
+    run.return_value.stdout = "invalid-secret"
+    with pytest.raises(WireGuardError, match="^Invalid generated WireGuard PSK$"):
+        wg.gen_psk()
+    with pytest.raises(WireGuardError, match="^Invalid WireGuard peer$"):
+        wg.add_peer(PEER_KEY, "10.0.0.2/32", "invalid-secret")
 
 
 @pytest.mark.parametrize(

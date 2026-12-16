@@ -223,6 +223,7 @@ def test_load_environment_explicitly(
         "WG_INTERFACE": "wg1",
         "WG_SERVER_ADDRESS": "10.4.0.1/16",
         "WG_LISTEN_PORT": "443",
+        "WG_PSK_DEFAULT": "false",
         "WG_DATA_DIR": str(tmp_path),
         "CLIENT_DNS": "9.9.9.9",
         "WG_EGRESS_INTERFACE": "eth0",
@@ -238,6 +239,7 @@ def test_load_environment_explicitly(
     assert loaded.interface == "wg1"
     assert loaded.server_address == IPv4Interface("10.4.0.1/16")
     assert loaded.listen_port == 443
+    assert not loaded.psk_default
     assert loaded.data_dir == tmp_path
     assert loaded.dns == IPv4Address("9.9.9.9")
     assert loaded.egress_interface == "eth0"
@@ -253,3 +255,4 @@ def test_load_environment_explicitly(
         },
     )
     assert Settings.load().interface == "wg0"
+    assert Settings.load().psk_default

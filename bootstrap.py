@@ -1,16 +1,12 @@
 """The sole owner of container interface, server identity, and IPv4 forwarding."""
 
 import json
-import os
 import re
-import stat
 import subprocess
-import tempfile
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from errors import ControlPlaneError, WireGuardError
-from keys import validate_key
+from keys import publish_private, read_private, validate_key
 
 if TYPE_CHECKING:
     from settings import Settings
@@ -56,43 +52,6 @@ class _Commands:
             self.run([*prefix, "-A", chain, *args])
 
 
-def _read_private(path: Path) -> str:
-    # Do not follow symlinks or permit device/FIFO reads. Repair old permissions
-    # through the same descriptor used for reading, without a path-based race.
-    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(descriptor, "r", encoding="ascii") as stream:
-        info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_size > 128:
-            raise ValueError("Invalid key file")
-        os.fchmod(stream.fileno(), 0o600)
-        return validate_key(stream.read(128).strip())
-
-
-def _publish(path: Path, content: str) -> None:
-    # Publish a complete, fsynced 0600 file exclusively. A competing creator
-    # wins without replacement; the caller always rereads the winning identity.
-    with tempfile.NamedTemporaryFile(
-        mode="w", encoding="ascii", dir=path.parent, prefix=".bootstrap-", delete=False
-    ) as stream:
-        temporary = Path(stream.name)
-        try:
-            os.fchmod(stream.fileno(), 0o600)
-            stream.write(content)
-            stream.flush()
-            os.fsync(stream.fileno())
-            try:
-                os.link(temporary, path)
-            except FileExistsError:
-                pass
-            descriptor = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                os.fsync(descriptor)
-            finally:
-                os.close(descriptor)
-        finally:
-            temporary.unlink()
-
-
 def _identity(settings: Settings, commands: _Commands) -> tuple[str, str]:
     try:
         settings.data_dir.mkdir(parents=True, exist_ok=True)
@@ -102,16 +61,16 @@ def _identity(settings: Settings, commands: _Commands) -> tuple[str, str]:
         }
         identity_file = settings.data_dir / "bootstrap.json"
         if not identity_file.exists():
-            _publish(identity_file, json.dumps(binding) + "\n")
+            publish_private(identity_file, json.dumps(binding) + "\n")
         if json.loads(identity_file.read_text(encoding="ascii")) != binding:
             raise ValueError("Bootstrap identity mismatch")
         path = settings.data_dir / "server_private.key"
         try:
-            private = _read_private(path)
+            private = read_private(path)
         except FileNotFoundError:
             private = validate_key(commands.run(["wg", "genkey"]).strip())
-            _publish(path, private + "\n")
-            private = _read_private(path)
+            publish_private(path, private + "\n")
+            private = read_private(path)
         public = validate_key(commands.run(["wg", "pubkey"], private + "\n").strip())
         return private, public
     except OSError, ValueError:

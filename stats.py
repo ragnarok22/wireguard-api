@@ -85,8 +85,8 @@ def aggregate(
             deleting=sum(record.state == "deleting" for record in records),
             applied=sum(
                 record.state == "active"
-                and record.public_key in observed
-                and observed[record.public_key].allowed_ips == (f"{record.address}/32",)
+                and not record.psk_pending
+                and sample.snapshot.matches(record)
                 for record in records
             ),
             observed=len(observed),

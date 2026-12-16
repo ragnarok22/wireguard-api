@@ -4,10 +4,15 @@ import ipaddress
 import math
 import re
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from errors import WireGuardError
 from keys import validate_key
+from psk import psk_digest, validate_psk
+
+if TYPE_CHECKING:
+    from storage import PeerRecord
 
 
 @dataclass(frozen=True)
@@ -25,6 +30,16 @@ class PeerStats:
 class Snapshot:
     public_key: str
     peers: dict[str, PeerStats]
+    # Never put secret material or internal digests on the public PeerStats.
+    psk_digests: dict[str, bytes] = field(default_factory=dict, repr=False)
+
+    def matches(self, record: PeerRecord) -> bool:
+        stats = self.peers.get(record.public_key)
+        return (
+            stats is not None
+            and stats.allowed_ips == (f"{record.address}/32",)
+            and self.psk_digests.get(record.public_key) == record.psk_digest
+        )
 
 
 def _unsigned(value: str) -> int:
@@ -79,12 +94,15 @@ class WireGuard:
                     raise ValueError("Invalid firewall mark")
 
             peers: dict[str, PeerStats] = {}
+            digests: dict[str, bytes] = {}
             for line in lines[1:]:
                 fields = line.split("\t")
                 if len(fields) != 8:
                     raise ValueError("Invalid peer row")
-                key, _, endpoint, allowed, handshake, rx, tx, keepalive = fields
+                key, psk, endpoint, allowed, handshake, rx, tx, keepalive = fields
                 validate_key(key)
+                if psk != "(none)":
+                    digests[key] = psk_digest(psk)
                 if key in peers or not endpoint:
                     raise ValueError("Invalid peer identity or endpoint")
                 allowed_ips = () if allowed == "(none)" else tuple(allowed.split(","))
@@ -104,7 +122,7 @@ class WireGuard:
                     transfer_tx=_unsigned(tx),
                     persistent_keepalive=persistent_keepalive,
                 )
-            return Snapshot(public_key=public_key, peers=peers)
+            return Snapshot(public_key, peers, digests)
         except ValueError:
             raise WireGuardError("Invalid WireGuard dump") from None
 
@@ -121,16 +139,36 @@ class WireGuard:
             raise WireGuardError("Invalid generated WireGuard key") from None
         return private_key, public_key
 
-    def add_peer(self, public_key: str, address: str) -> None:
+    def gen_psk(self) -> str:
+        try:
+            return validate_psk(self._run(["wg", "genpsk"]).strip())
+        except ValueError:
+            raise WireGuardError("Invalid generated WireGuard PSK") from None
+
+    def add_peer(self, public_key: str, address: str, psk: str | None = None) -> None:
         try:
             validate_key(public_key)
+            if psk is not None:
+                validate_psk(psk)
             network = ipaddress.IPv4Network(address, strict=True)
             if network.prefixlen != 32 or str(network) != address:
                 raise ValueError("Expected a canonical IPv4 host network")
         except ValueError:
             raise WireGuardError("Invalid WireGuard peer") from None
+        # Omitting preshared-key would leave an old key installed on updates.
         self._run(
-            ["wg", "set", self.interface, "peer", public_key, "allowed-ips", address]
+            [
+                "wg",
+                "set",
+                self.interface,
+                "peer",
+                public_key,
+                "preshared-key",
+                "/dev/stdin" if psk is not None else "/dev/null",
+                "allowed-ips",
+                address,
+            ],
+            input_text=None if psk is None else psk + "\n",
         )
 
     def remove_peer(self, public_key: str) -> None:

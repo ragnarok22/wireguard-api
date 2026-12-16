@@ -12,14 +12,15 @@ import sqlite3
 import time
 from collections.abc import Generator
 from contextlib import AbstractContextManager, contextmanager
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import Literal
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from errors import ConflictError, NotFoundError, StorageError
 from keys import validate_key
 from legacy import client_address, read_legacy
+from psk import load_cipher, psk_digest, seal, unseal
 from storage_lock import StorageLock
 
 
@@ -30,6 +31,12 @@ class PeerRecord:
     address: str
     state: Literal["pending", "active", "deleting"]
     created_at: float
+    psk_status: Literal["prepared", "enabling", "enabled", "disabling"] | None = None
+    psk_digest: bytes | None = field(default=None, repr=False)
+
+    @property
+    def psk_pending(self) -> bool:
+        return self.psk_status in ("enabling", "disabling")
 
 
 @dataclass(frozen=True)
@@ -72,6 +79,22 @@ _SCHEMA = (
         WHERE status = 'pending'""",
 )
 
+_PSK_SCHEMA = """CREATE TABLE peer_psks (
+    peer_id TEXT PRIMARY KEY REFERENCES peers(id) ON DELETE CASCADE,
+    preparation_id TEXT UNIQUE,
+    status TEXT NOT NULL CHECK(status IN ('prepared','enabling','enabled','disabling')),
+    digest BLOB NOT NULL UNIQUE CHECK(length(digest) = 32),
+    sealed BLOB NOT NULL CHECK(length(sealed) = 72)
+)"""
+
+# Ordinary reads (including telemetry) only need the desired key's digest.
+_PEER_QUERY = """SELECT p.*, k.status AS psk_status,
+    CASE WHEN k.status IN ('enabling','enabled') THEN k.digest END AS psk_digest
+    FROM peers p LEFT JOIN peer_psks k ON p.id = k.peer_id"""
+
+_KEY_QUERY = """SELECT p.id, p.public_key, k.sealed, k.digest
+    FROM peer_psks k JOIN peers p ON p.id = k.peer_id"""
+
 
 class Store:
     def __init__(
@@ -83,6 +106,7 @@ class Store:
         lock_timeout: float = 5.0,
     ) -> None:
         self.path = path.absolute()
+        self._master_path = self.path.with_name("psk_master.key")
         # Match Settings without coupling persistence to its environment loader.
         if re.fullmatch(r"[A-Za-z0-9_.][A-Za-z0-9_.-]{0,14}", interface) is None:
             raise StorageError("Invalid storage interface name")
@@ -152,20 +176,35 @@ class Store:
                     "INSERT INTO metadata VALUES (1, 1, ?, ?, 0)",
                     (self.interface, self.server_address),
                 )
-            elif tables != {"metadata", "peers", "operations"}:
+            base = {"metadata", "peers", "operations"}
+            if tables and tables not in (base, base | {"peer_psks"}):
                 raise StorageError("Unrecognized peer storage schema")
-            self._check_identity(connection)
+            version = 2 if "peer_psks" in tables else 1
+            self._check_identity(connection, version)
             # Check structural corruption before trusting the migration marker.
             self._quick_check(connection)
-            for table, record in (
-                ("peers", PeerRecord),
-                ("operations", OperationRecord),
+            if version == 1:
+                # Absence of a row means no PSK, including all pre-upgrade peers.
+                connection.execute(_PSK_SCHEMA)
+                connection.execute("UPDATE metadata SET version = 2")
+            for table, expected in (
+                ("peers", ["id", "public_key", "address", "state", "created_at"]),
+                ("operations", [f.name for f in fields(OperationRecord)]),
+                (
+                    "peer_psks",
+                    ["peer_id", "preparation_id", "status", "digest", "sealed"],
+                ),
             ):
                 columns = [
                     row[1] for row in connection.execute(f"PRAGMA table_info({table})")
                 ]
-                if columns != [field.name for field in fields(record)]:
+                if columns != expected:
                     raise StorageError("Unrecognized peer storage schema")
+            # Fail closed before the first kernel mutation, including staged keys.
+            if connection.execute("SELECT 1 FROM peer_psks LIMIT 1").fetchone():
+                cipher = load_cipher(self._master_path)
+                for row in connection.execute(_KEY_QUERY):
+                    unseal(cipher, *row)
             migrated = connection.execute("SELECT migrated FROM metadata").fetchone()[0]
             if not migrated:
                 if (
@@ -181,12 +220,12 @@ class Store:
                     self._insert_peer(connection, public_key, address, None, None)
                 connection.execute("UPDATE metadata SET migrated = 1")
 
-    def _check_identity(self, connection: sqlite3.Connection) -> None:
+    def _check_identity(self, connection: sqlite3.Connection, version: int = 2) -> None:
         rows = connection.execute(
             "SELECT version, interface, server_address FROM metadata"
         ).fetchall()
         if len(rows) != 1 or tuple(rows[0]) != (
-            1,
+            version,
             self.interface,
             self.server_address,
         ):
@@ -245,16 +284,14 @@ class Store:
     ) -> list[PeerRecord]:
         with self._connection() as connection:
             rows = connection.execute(
-                "SELECT * FROM peers WHERE (? IS NULL OR id > ?) ORDER BY id LIMIT ?",
+                _PEER_QUERY + " WHERE (? IS NULL OR p.id > ?) ORDER BY p.id LIMIT ?",
                 (after, after, -1 if limit is None else max(0, limit)),
             )
             return [PeerRecord(**dict(row)) for row in rows]
 
     def get_peer(self, id: str) -> PeerRecord | None:
         with self._connection() as connection:
-            row = connection.execute(
-                "SELECT * FROM peers WHERE id = ?", (id,)
-            ).fetchone()
+            row = connection.execute(_PEER_QUERY + " WHERE p.id = ?", (id,)).fetchone()
             return None if row is None else PeerRecord(**dict(row))
 
     def get_operation(self, id: str) -> OperationRecord | None:
@@ -296,20 +333,102 @@ class Store:
         address: str,
         request_key: str | None = None,
         fingerprint: str | None = None,
+        psk: str | None = None,
     ) -> tuple[PeerRecord, OperationRecord]:
         validate_key(public_key)
         address = client_address(address, self._server)
         try:
             with self._connection(write=True) as connection:
-                return self._insert_peer(
+                peer, operation = self._insert_peer(
                     connection, public_key, address, request_key, fingerprint
                 )
+                if psk is not None:
+                    digest = self._insert_psk(connection, peer, psk, None)
+                    peer = replace(peer, psk_status="enabled", psk_digest=digest)
+                return peer, operation
         except StorageError as exc:
             if isinstance(exc.__cause__, sqlite3.IntegrityError):
                 raise ConflictError(
                     "Peer key, address or request key already reserved"
                 ) from exc
             raise
+
+    def _insert_psk(
+        self,
+        connection: sqlite3.Connection,
+        peer: PeerRecord,
+        psk: str,
+        preparation_id: UUID | None,
+    ) -> bytes:
+        existing = connection.execute(_KEY_QUERY + " LIMIT 1").fetchone()
+        cipher = load_cipher(self._master_path, create=existing is None)
+        if existing is not None:
+            # Never mix keys if the master file was replaced while running.
+            unseal(cipher, *existing)
+        digest = psk_digest(psk)
+        connection.execute(
+            "INSERT INTO peer_psks VALUES (?, ?, ?, ?, ?)",
+            (
+                peer.id,
+                str(preparation_id) if preparation_id else None,
+                "prepared" if preparation_id else "enabled",
+                digest,
+                seal(cipher, peer.id, peer.public_key, psk),
+            ),
+        )
+        return digest
+
+    def peer_psk(self, peer: PeerRecord) -> str | None:
+        if peer.psk_digest is None:
+            return None
+        with self._connection() as connection:
+            row = connection.execute(
+                _KEY_QUERY + " WHERE p.id = ? AND k.digest = ?",
+                (peer.id, peer.psk_digest),
+            ).fetchone()
+            if row is None:
+                raise StorageError("Missing desired PSK")
+            return unseal(load_cipher(self._master_path), *row)
+
+    def prepare_psk(self, peer: PeerRecord, psk: str) -> UUID:
+        preparation_id = uuid4()
+        with self._connection(write=True) as connection:
+            self._insert_psk(connection, peer, psk, preparation_id)
+        return preparation_id
+
+    def request_psk(self, peer_id: str, preparation_id: UUID | None) -> None:
+        """Persist the desired change first. An old activation cannot undo removal."""
+        with self._connection(write=True) as connection:
+            if preparation_id is not None:
+                result = connection.execute(
+                    "UPDATE peer_psks SET status = CASE WHEN status = 'prepared' "
+                    "THEN 'enabling' ELSE status END WHERE peer_id = ? "
+                    "AND preparation_id = ? AND status != 'disabling'",
+                    (peer_id, str(preparation_id)),
+                )
+                if not result.rowcount:
+                    raise ConflictError("No matching PSK preparation")
+            else:
+                connection.execute(
+                    "DELETE FROM peer_psks WHERE peer_id = ? AND status = 'prepared'",
+                    (peer_id,),
+                )
+                connection.execute(
+                    "UPDATE peer_psks SET status = 'disabling' WHERE peer_id = ?",
+                    (peer_id,),
+                )
+
+    def confirm_psk(self, peer: PeerRecord) -> None:
+        with self._connection(write=True) as connection:
+            if peer.psk_status == "enabling":
+                connection.execute(
+                    "UPDATE peer_psks SET status = 'enabled' WHERE peer_id = ?",
+                    (peer.id,),
+                )
+            else:
+                connection.execute(
+                    "DELETE FROM peer_psks WHERE peer_id = ?", (peer.id,)
+                )
 
     def request_delete(self, peer_id: str) -> OperationRecord:
         with self._connection(write=True) as connection:
@@ -411,6 +530,9 @@ class Store:
         with self._connection() as connection:
             return int(
                 connection.execute(
-                    "SELECT count(*) FROM operations WHERE status = 'pending'"
+                    """SELECT (SELECT count(*) FROM operations WHERE status = 'pending')
+                        + (SELECT count(*) FROM peer_psks k JOIN peers p
+                           ON p.id = k.peer_id WHERE p.state = 'active'
+                           AND k.status IN ('enabling','disabling'))"""
                 ).fetchone()[0]
             )

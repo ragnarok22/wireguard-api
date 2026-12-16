@@ -6,6 +6,7 @@ import threading
 import time
 from dataclasses import replace
 from ipaddress import IPv4Address
+from uuid import UUID
 
 from configuration import client_config
 from errors import (
@@ -15,7 +16,14 @@ from errors import (
     NotFoundError,
     WireGuardError,
 )
-from models import CreateResult, PeerCreate, PeerPage, PeerView, ServerView
+from models import (
+    CreateResult,
+    PeerCreate,
+    PeerPage,
+    PeerView,
+    PskPreparation,
+    ServerView,
+)
 from settings import Settings
 from stats import VpnSample
 from storage import OperationRecord, PeerRecord, Store
@@ -64,36 +72,46 @@ class PeerService:
             pending = self.store.pending_count()
             return VpnSample(snapshot, records, pending, time.time(), time.monotonic())
 
-    @staticmethod
-    def _matches(record: PeerRecord, snapshot: Snapshot) -> bool:
-        stats = snapshot.peers.get(record.public_key)
-        return stats is not None and stats.allowed_ips == (f"{record.address}/32",)
+    def _record(self, peer_id: str) -> PeerRecord:
+        peer = self.store.get_peer(peer_id)
+        if peer is None:
+            raise NotFoundError("Peer not found")
+        return peer
 
-    def _view(self, record: PeerRecord, snapshot: Snapshot) -> PeerView:
+    def _install(self, record: PeerRecord) -> None:
+        self._snapshot = None
+        self.backend.add_peer(
+            record.public_key, f"{record.address}/32", self.store.peer_psk(record)
+        )
+
+    def _view(self, record: PeerRecord, snapshot: Snapshot | None) -> PeerView:
         return PeerView(
             id=record.id,
             public_key=record.public_key,
             address=record.address,
             state=record.state,
             created_at=record.created_at,
-            applied=record.state == "active" and self._matches(record, snapshot),
-            observation=snapshot.peers.get(record.public_key),
+            psk_enabled=record.psk_digest is not None,
+            applied=record.state == "active"
+            and not record.psk_pending
+            and snapshot is not None
+            and snapshot.matches(record),
+            observation=None
+            if snapshot is None
+            else snapshot.peers.get(record.public_key),
         )
 
     def _apply(self, operation: OperationRecord) -> OperationRecord:
         try:
             if operation.kind == "create":
-                self.backend.add_peer(operation.public_key, f"{operation.address}/32")
+                peer = self._record(operation.peer_id)
+                self._install(peer)
+                if not self.snapshot(force=True).matches(peer):
+                    raise WireGuardError("Peer application could not be verified")
             else:
                 self.backend.remove_peer(operation.public_key)
-            observed = self.snapshot(force=True).peers.get(operation.public_key)
-            if operation.kind == "create":
-                if observed is None or observed.allowed_ips != (
-                    f"{operation.address}/32",
-                ):
-                    raise WireGuardError("Peer application could not be verified")
-            elif observed is not None:
-                raise WireGuardError("Peer revocation could not be verified")
+                if operation.public_key in self.snapshot(force=True).peers:
+                    raise WireGuardError("Peer revocation could not be verified")
             self.store.complete_operation(operation.id)
             return replace(operation, status="complete", error=None)
         except ControlPlaneError as exc:
@@ -119,13 +137,16 @@ class PeerService:
             for key in snapshot.peers.keys() - desired.keys():
                 self.backend.remove_peer(key)
             for record in desired.values():
-                if record.state == "active" and not self._matches(record, snapshot):
-                    self.backend.add_peer(record.public_key, f"{record.address}/32")
+                if record.state == "active" and not snapshot.matches(record):
+                    self._install(record)
             final = self.snapshot(force=True)
             if set(final.peers) != set(desired) or any(
-                not self._matches(record, final) for record in desired.values()
+                not final.matches(record) for record in desired.values()
             ):
                 raise WireGuardError("WireGuard state has not converged")
+            for record in desired.values():
+                if record.psk_pending:
+                    self.store.confirm_psk(record)
 
     def is_ready(self) -> bool:
         with self._mutex, self.store.lock():
@@ -135,7 +156,7 @@ class PeerService:
             return (
                 self.store.pending_count() == 0
                 and set(snapshot.peers) == {record.public_key for record in records}
-                and all(self._matches(record, snapshot) for record in records)
+                and all(snapshot.matches(record) for record in records)
             )
 
     def _address(self, requested: IPv4Address | None) -> str:
@@ -157,11 +178,20 @@ class PeerService:
         raise ConflictError("The client address pool is exhausted")
 
     def create(self, request: PeerCreate, request_key: str) -> CreateResult:
-        fingerprint = hashlib.sha256(request.model_dump_json().encode()).hexdigest()
+        # Preserve the original JSON fingerprint for peers created without a PSK.
+        # An omitted flag on retry must follow the original node default.
+        explicit = "use_psk" in request.model_fields_set
+        use_psk = request.use_psk if explicit else self.settings.psk_default
+        legacy = request.model_dump_json(exclude={"use_psk"})
+        without_psk = hashlib.sha256(legacy.encode()).hexdigest()
+        with_psk = hashlib.sha256(request.model_dump_json().encode()).hexdigest()
+        fingerprint = with_psk if use_psk else without_psk
         with self._mutex, self.store.lock():
             previous = self.store.find_request(request_key)
             if previous is not None:
-                if previous.fingerprint != fingerprint:
+                if previous.fingerprint != fingerprint and (
+                    explicit or previous.fingerprint not in (with_psk, without_psk)
+                ):
                     raise ConflictError(
                         "Idempotency key was used for a different request"
                     )
@@ -181,8 +211,9 @@ class PeerService:
             public_key = request.public_key
             if public_key is None:
                 private_key, public_key = self.backend.gen_keys()
+            psk = self.backend.gen_psk() if use_psk else None
             peer, operation = self.store.create_peer(
-                public_key, address, request_key, fingerprint
+                public_key, address, request_key, fingerprint, psk
             )
             operation = self._apply(operation)
             peer = replace(
@@ -199,11 +230,53 @@ class PeerService:
                 operation=operation,
                 private_key=private_key,
                 client_config=None
-                if private_key is None
+                if private_key is None and psk is None
                 else client_config(
-                    self.settings, address, snapshot.public_key, private_key
+                    self.settings,
+                    address,
+                    snapshot.public_key,
+                    private_key or "<YOUR_PRIVATE_KEY>",
+                    psk,
                 ),
             )
+
+    def _active_peer(self, peer_id: str) -> PeerRecord:
+        peer = self._record(peer_id)
+        if peer.state != "active":
+            raise ConflictError("Only active peers can change PSK settings")
+        return peer
+
+    def prepare_psk(self, peer_id: str) -> PskPreparation:
+        with self._mutex, self.store.lock():
+            peer = self._active_peer(peer_id)
+            if peer.psk_status is not None:
+                raise ConflictError("A PSK is already configured or prepared")
+            server_key = self.snapshot(force=True).public_key
+            psk = self.backend.gen_psk()
+            return PskPreparation(
+                preparation_id=self.store.prepare_psk(peer, psk),
+                client_config=client_config(
+                    self.settings, peer.address, server_key, "<YOUR_PRIVATE_KEY>", psk
+                ),
+            )
+
+    def change_psk(self, peer_id: str, preparation_id: UUID | None) -> PeerView:
+        with self._mutex, self.store.lock():
+            self._active_peer(peer_id)
+            self.store.request_psk(peer_id, preparation_id)
+            peer = self._record(peer_id)
+            try:
+                snapshot = self.snapshot(force=True)
+                if not snapshot.matches(peer):
+                    self._install(peer)
+                    snapshot = self.snapshot(force=True)
+                if peer.psk_pending and snapshot.matches(peer):
+                    self.store.confirm_psk(peer)
+                    peer = self._record(peer_id)
+                return self._view(peer, snapshot)
+            except ControlPlaneError:
+                # The change is durable. Poll the peer while reconciliation retries.
+                return self._view(peer, None)
 
     def delete(self, peer_id: str) -> OperationRecord:
         with self._mutex, self.store.lock():
@@ -211,10 +284,7 @@ class PeerService:
             return self._apply(self.store.request_delete(peer_id))
 
     def get(self, peer_id: str) -> PeerView:
-        record = self.store.get_peer(peer_id)
-        if record is None:
-            raise NotFoundError("Peer not found")
-        return self._view(record, self.snapshot())
+        return self._view(self._record(peer_id), self.snapshot())
 
     def list(self, limit: int, after: str | None) -> PeerPage:
         records = self.store.list_peers(limit=limit + 1, after=after)
@@ -237,6 +307,7 @@ class PeerService:
             peer.address,
             self.snapshot().public_key,
             "<YOUR_PRIVATE_KEY>",
+            "<YOUR_PRESHARED_KEY>" if peer.psk_enabled else None,
         )
 
     def server(self) -> ServerView:
