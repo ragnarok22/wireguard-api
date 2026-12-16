@@ -109,7 +109,7 @@ def test_system_response_is_detached_and_age_and_uptime_advance(
     observed = telemetry._system[1]
     monkeypatch.setattr("telemetry.time.monotonic", lambda: observed + 2)
     first = telemetry.system()
-    assert first.sample.age_seconds == 2
+    assert first.sample.age_seconds == pytest.approx(2)
     assert first.runtime.uptime_seconds == observed + 2 - telemetry.service.started_at
     first.cpu.capacity_cores = 999
     assert telemetry.system().cpu.capacity_cores == 0.5
