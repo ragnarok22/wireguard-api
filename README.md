@@ -32,6 +32,9 @@ ready-to-import WireGuard configs.
   pool, with generated keys or a client-supplied public key.
 - **Client configuration:** generated credentials and a complete configuration
   are returned once; existing peers have a configuration template.
+- **Preshared keys (PSKs):** new peers get an independent 256-bit PSK by
+  default. [Migrate existing clients individually](#migrate-an-existing-peer-to-a-psk)
+  when they are ready to switch.
 - **Durable operations:** SQLite records desired state before kernel changes;
   reconciliation retries pending work and restores peers after recreation.
 - **Monitoring:** separate public liveness and readiness probes, plus Prometheus
@@ -42,8 +45,7 @@ on UDP `51820`, and configures IPv4 forwarding and subnet-scoped NAT. The API
 listens separately on TCP `8008`. This is an **exclusive, IPv4-only VPN node**:
 the database owns the interface's entire peer inventory. Reconciliation removes
 unmanaged peers and repairs managed peers; do not share the interface with
-another peer manager. Client routes use only `0.0.0.0/0`, not IPv6. Preshared keys
-are not supported or exposed.
+another peer manager. Client routes use only `0.0.0.0/0`, not IPv6.
 
 ## Deployment
 
@@ -63,7 +65,7 @@ owners of the same interface.
 
 The included Compose file binds the management API to **`127.0.0.1` by default**.
 Use an SSH tunnel or a restricted HTTPS reverse proxy for remote management.
-Protect API traffic: a generated creation response contains a client private key.
+Protect API traffic: creation and PSK preparation responses carry client secrets.
 
 ### Docker Compose
 
@@ -179,6 +181,7 @@ values take precedence. Compose passes the application settings below.
 | `WG_SERVER_ADDRESS` | `10.13.13.1/24` | Usable IPv4 server address and pool prefix, `/16`–`/30`. Network, broadcast, and server addresses are unavailable to clients. |
 | `WG_LISTEN_PORT` | `51820` | Container WireGuard UDP listener, integer `1`–`65535`. |
 | `WG_DATA_DIR` | `/config` | Persistent data directory; Compose mounts `./config` here. |
+| `WG_PSK_DEFAULT` | `true` | Use a unique PSK for new peers unless `use_psk` is specified. Changing this never rekeys existing peers. |
 | `CLIENT_DNS` | `1.1.1.1` | Single IPv4 DNS address included in client configurations. |
 | `WG_EGRESS_INTERFACE` | Unset | Optional existing egress interface; otherwise discover it from the route to `1.1.1.1`. Must differ from `WG_INTERFACE`. |
 | `WG_COMMAND_TIMEOUT` | `5` | Subprocess timeout in seconds, greater than `0` and at most `60`. |
@@ -219,12 +222,20 @@ Keep the entire data directory across container recreation:
 | `peers.sqlite3.lock` | Interprocess lock serializing allocation, persistence, and kernel mutation. |
 | `bootstrap.json` | Pins the interface name and server address/pool to this volume. |
 | `server_private.key` | Server identity; an existing valid key is preserved rather than regenerated. |
+| `psk_master.key` | Independent AES-256-GCM key, generated on the first PSK creation or preparation. Keep it with the matching database. |
 | `peers.json` | Optional legacy import input; preserved unchanged after migration, never used as a live inventory afterward. |
 
 The database and bootstrap identity files are created with restrictive `0600`
 permissions; existing server-key permissions are repaired to `0600`. Client
 private keys are never persisted. Back up the data directory with the service
 stopped so the database and server identity stay consistent.
+
+SQLite stores authenticated ciphertext bound to each peer's ID and public key.
+The `0600` master key is separate from SQLite, the server key and `API_TOKEN`.
+Token rotation does not change PSKs. Encryption protects a database-only copy;
+anyone with the **whole directory** has both the ciphertext and the key. If
+stored PSKs cannot be authenticated, startup stops. Restore the matching
+checkpoint rather than generating a replacement master key.
 
 ## Upgrading an existing deployment
 
@@ -237,10 +248,20 @@ that deployment. Other releases/configurations need an inventory and identity
 review first; arbitrary linuxserver wg-quick configurations are not an automatic
 upgrade path.
 
-The current SQLite format has `metadata.version = 1`. Startup requires the
-recognized tables/columns, matching interface/address identity, and a successful
-integrity check. Unknown schemas and corrupt databases block startup rather than
-being reset. A matching version number alone is not a downgrade guarantee:
+Startup upgrades SQLite format `metadata.version = 1` to `2` transactionally.
+Existing SQLite and imported JSON peers start **without** a PSK, retaining their
+addresses and client configurations. Old idempotent retries keep their original
+identity even after the creation default changes. Take an offline checkpoint
+before upgrading; older images require the pre-upgrade data.
+
+**Provisioning integrations:** new peers default to PSKs in both key modes.
+Save the first `client_config` response, including for external keys. Set
+`WG_PSK_DEFAULT=false` before upgrading if your integration still builds
+profiles solely from the later template. You can then opt in per request.
+
+Startup requires recognized tables/columns, matching interface/address identity,
+and a successful integrity check. Unknown schemas and corrupt databases block
+startup rather than being reset. A matching version number alone is not a downgrade guarantee:
 only use releases whose data/API compatibility has been explicitly verified.
 The tested downgrade to v0.4.2 uses its **pre-upgrade backup**, not the new SQLite
 directory. v0.4.2 does not read SQLite, and the preserved legacy JSON is not
@@ -294,9 +315,9 @@ peer allocations, and client configurations. Do not casually delete
 ### Consistent offline backups
 
 Stop the sole owner of the node before copying **the entire data directory**.
-This includes the server key, bootstrap binding, SQLite database and any journal
-or WAL files, legacy input, and operation/idempotency history. A live copy of
-`peers.sqlite3` alone is not the supported backup procedure. Save the deployment
+This includes the server and PSK master keys, bootstrap binding, SQLite database
+and any journal or WAL files, legacy input, and operation/idempotency history.
+A live copy of `peers.sqlite3` alone is insufficient. Save the deployment
 settings and exact image reference/digest alongside each checkpoint; `.env` and
 saved client credentials are separate secrets and are not inside `/config`.
 
@@ -314,7 +335,7 @@ docker inspect --format '{{.Image}}' "$CONTAINER" > "$BACKUP.image-id"
 # Also record the registry reference/digest used to deploy this container.
 # Retain the old image locally, or save it if that digest cannot be pulled again.
 docker compose stop app
-for file in server_private.key bootstrap.json peers.sqlite3 peers.json; do
+for file in server_private.key psk_master.key bootstrap.json peers.sqlite3 peers.json; do
   if [ -f "config/$file" ]; then sudo chmod 600 "config/$file"; fi
 done
 sudo tar --numeric-owner -cpf - -C ./config . > "$BACKUP"
@@ -325,9 +346,10 @@ docker compose start app
 Check each command succeeds before continuing. Keep the backup/archive,
 deployment secrets, and client credentials restricted to their owner (`0600`),
 with private backup directories (`0700`). Encrypt copies kept off-host: the
-archive contains the server's private key. For a custom mount or named volume,
-use the same stopped-service procedure, mounting the source read-only into a
-helper container and archiving it in full. Do not print keys or credential-bearing
+archive contains the server's private key and any PSK master key. For a custom
+mount or named volume, use the same stopped-service procedure, mounting the
+source read-only into a helper container and archiving it in full.
+Do not print keys or credential-bearing
 API responses into backup logs.
 
 ### Restore and verify a checkpoint
@@ -498,7 +520,10 @@ OpenAPI documentation is available at `/docs` and `/redoc`, with the schema at
 | `GET` | `/v1/peers?limit=50&after=<UUID>` | Page through desired peers and kernel observations. |
 | `POST` | `/v1/peers` | Create a generated-key or external-key peer with `Idempotency-Key`. |
 | `GET` | `/v1/peers/{peer_id}` | Inspect a UUID peer, its state, and whether it is applied. |
-| `GET` | `/v1/peers/{peer_id}/config-template` | Full client template with `<YOUR_PRIVATE_KEY>` placeholder. |
+| `GET` | `/v1/peers/{peer_id}/config-template` | Full template with placeholders for client secrets. |
+| `POST` | `/v1/peers/{peer_id}/psk/prepare` | Prepare a one-time configuration for an active peer without a PSK. |
+| `PUT` | `/v1/peers/{peer_id}/psk` | Activate the prepared PSK by `preparation_id`. |
+| `DELETE` | `/v1/peers/{peer_id}/psk` | Discard a preparation or disable the peer's PSK. |
 | `DELETE` | `/v1/peers/{peer_id}` | Revoke a UUID peer; `204` when complete or `202` while pending. |
 | `GET` | `/v1/operations/{operation_id}` | Read durable operation progress by UUID. |
 | `GET` | `/livez` | Process liveness. |
@@ -511,6 +536,13 @@ OpenAPI documentation is available at `/docs` and `/redoc`, with the schema at
 header of **1–128 characters from `[A-Za-z0-9_.:-]`**. Creation rejects query
 parameters and unknown body fields. Use a distinct request key for each new
 peer and preserve it for retries.
+
+`use_psk` is an optional JSON boolean in either key mode. Omit it for the node
+default (`true`), explicitly enable it with `{"key_mode":"generated","use_psk":true}`,
+or use `{"key_mode":"generated","use_psk":false}` for a profile without a PSK.
+The server generates keys with `wg genpsk`; callers cannot supply a PSK.
+This adds a symmetric secret to WireGuard's handshake and works with official
+clients. It does not perform automatic post-quantum key exchange or rotation.
 
 This command writes the complete response and extracted client configuration
 to restrictive files. The output paths are `./client-create.json` and
@@ -533,7 +565,7 @@ export OPERATION_ID="$(jq -r '.operation.id' ./client-create.json)"
 Only import `./client.conf` and activate the tunnel after the operation is
 `complete`. A new generated response has `peer`, `operation`, `private_key`,
 `client_config`, and `replayed: false`, with `Cache-Control: no-store`. The peer
-includes `id`, `public_key`, bare IPv4 `address`, `state`, `created_at`, `applied`,
+includes `id`, `public_key`, bare IPv4 `address`, `state`, `created_at`, `psk_enabled`, `applied`,
 and nullable `observation`. Operation records include UUID `id` and `peer_id`,
 `kind`, `status`, public key/address, nullable safe `error`, `created_at`, and
 request key/fingerprint. Timestamps are Unix seconds.
@@ -548,6 +580,7 @@ observations, and operation request metadata omitted):
     "public_key": "<client-public-key>",
     "address": "10.13.13.2",
     "state": "active",
+    "psk_enabled": true,
     "applied": true
   },
   "operation": {
@@ -567,8 +600,9 @@ observations, and operation request metadata omitted):
 - **`202`**: intent is durable but application is pending. Save the initial
   credentials now, then poll the returned operation ID. `Retry-After: 5`
   advises when to check again; this is not a completed tunnel setup.
-- The initial generated response returns credentials **once**, including when
-  accepted as pending. They are not stored for subsequent retrieval.
+- The initial response returns credentials **once**, including when accepted
+  as pending. The server stores encrypted PSKs for reconciliation only.
+  Save the configuration immediately; it cannot be retrieved later.
 
 The rendered configuration has this shape (keys are placeholders):
 
@@ -580,11 +614,13 @@ DNS = 1.1.1.1
 
 [Peer]
 PublicKey = <server-public-key>
+PresharedKey = <generated-preshared-key>
 Endpoint = vpn.your-domain.tld:51820
 AllowedIPs = 0.0.0.0/0
 PersistentKeepalive = 25
 ```
 
+The `PresharedKey` line is omitted for a peer without a PSK.
 Replace the example endpoint with your real server address in deployment
 settings. Keep both saved files private; both contain the client's private key.
 
@@ -592,17 +628,22 @@ settings. Keep both saved files private; both contain the client's private key.
 
 To keep private-key generation on the client, use `key_mode: "external"` and a
 canonical base64 WireGuard public key encoding 32 bytes. Generated mode forbids
-a supplied public key. External mode requires one and returns null
-`private_key` and `client_config` fields.
+a supplied public key. External mode always returns `private_key: null`.
+With a PSK, `client_config` contains the PSK and `<YOUR_PRIVATE_KEY>` **once**.
+Replace that placeholder locally before importing. Without a PSK,
+`client_config` is null; use the template endpoint.
 
 ```bash
+umask 077
 export CLIENT_PUBLIC_KEY="replace-with-your-canonical-WireGuard-public-key"
+export EXTERNAL_REQUEST_KEY="external-client-$(uuidgen)"
 curl --fail-with-body -X POST "$API_URL/v1/peers" \
   -H "X-API-Token: $API_TOKEN" \
-  -H "Idempotency-Key: external-client-$(uuidgen)" \
+  -H "Idempotency-Key: $EXTERNAL_REQUEST_KEY" \
   -H "Content-Type: application/json" \
   -d "$(jq -n --arg key "$CLIENT_PUBLIC_KEY" \
-    '{key_mode:"external", public_key:$key, address:"10.13.13.10"}')"
+    '{key_mode:"external", public_key:$key, address:"10.13.13.10"}')" \
+  -o ./external-create.json
 ```
 
 `address` is optional in either mode. Supply a **bare IPv4 address**, not CIDR
@@ -649,7 +690,8 @@ curl --fail-with-body "$API_URL/v1/peers/$PEER_ID" \
 The list is `{"items": [...], "next_cursor": "<UUID>"}`; `next_cursor` is null
 on the last page. Pass it as `after` on the next request. `limit` defaults to
 `50` and accepts `1`–`100`. Peer states are `pending`, `active`, and `deleting`.
-`applied` reports whether an active peer's kernel address matches desired state;
+`psk_enabled` reflects the desired state. `applied` requires an active peer,
+the exact kernel address and PSK (or its absence), and no pending PSK change;
 `observation` contains live endpoint, traffic, handshake, and keepalive data.
 
 For a non-null cursor returned by the previous page:
@@ -669,8 +711,54 @@ jq -er '.config' ./client-template.json > ./client-template.conf
 
 This returns JSON with a `config` string containing both `[Interface]` and
 `[Peer]`, including `PrivateKey = <YOUR_PRIVATE_KEY>`. Replace that placeholder
-locally with your retained client private key before import. A template never
-retrieves a generated private key and contains no preshared key.
+locally with your retained client private key before import. For PSK-enabled
+peers, also replace `<YOUR_PRESHARED_KEY>` with your saved PSK. Templates
+never reveal either secret.
+
+### Migrate an existing peer to a PSK
+
+Start with an active peer whose `psk_enabled` is `false`. Keep its existing
+client profile and private key. The API preserves the UUID, address and key
+pair. **Prepare first**; the old tunnel keeps working through this step:
+
+```bash
+umask 077
+PSK_URL="$API_URL/v1/peers/$PEER_ID/psk"
+curl --fail-with-body -X POST "$PSK_URL/prepare" \
+  -H "X-API-Token: $API_TOKEN" -o ./psk-prepare.json &&
+jq -er '.client_config' ./psk-prepare.json > ./client-updated.conf
+```
+
+The `Cache-Control: no-store` response contains `preparation_id` (a UUID)
+and `client_config` (the one-time configuration).
+Replace `<YOUR_PRIVATE_KEY>` locally in the new file, or copy just its
+`PresharedKey` line into the existing client's `[Peer]` section. Keep the
+updated profile ready to import. A second preparation returns `409`. If the
+response was lost, discard the preparation with `DELETE` below and prepare again.
+
+**Activate** when the client can switch. New handshakes require the same PSK
+at both ends. Use a management connection independent of the tunnel being changed.
+
+```bash
+curl --fail-with-body -X PUT "$PSK_URL" \
+  -H "X-API-Token: $API_TOKEN" -H "Content-Type: application/json" \
+  -d "$(jq -c '{preparation_id}' ./psk-prepare.json)"
+```
+
+`PUT` and `DELETE` return the peer: `200` when verified or `202` while pending.
+For `202`, poll `GET /v1/peers/{peer_id}` from `Location` until `applied` is
+true and `psk_enabled` matches the requested setting. Repeating the same
+activation does not generate a new key. Import the updated profile and verify a
+fresh handshake. The API cannot recover either secret from a later request.
+
+To **cancel** a preparation or **disable** an active PSK:
+
+```bash
+curl --fail-with-body -X DELETE "$PSK_URL" -H "X-API-Token: $API_TOKEN"
+```
+
+If it was active, also remove `PresharedKey` from the client. A discarded
+preparation ID cannot activate a replacement key.
 
 ### Revoke a peer and poll an operation
 
@@ -711,7 +799,7 @@ Codes include `http_error` (`401`/`403` and routing errors), `invalid_input`
 Details are safe: validation errors identify fields without echoing submitted
 values, and backend failures do not expose subprocess output or credentials.
 A failure before durable acceptance returns an error; a durable mutation that
-needs retry returns `202` with its operation instead of claiming success.
+needs retry returns `202` with its operation (or the peer for PSK changes).
 
 ## Health and monitoring
 
@@ -736,8 +824,10 @@ curl --fail-with-body "$API_URL/v1/system" -H "X-API-Token: $API_TOKEN"
   by the server (client download). Scope is `current_interface`, including any
   unmanaged peer awaiting reconciliation. Counters belong to currently installed
   peers, can reset, and are not persisted historical totals.
-- `pool`: network, capacity, reserved addresses, and available addresses;
-  `pending_operations`, application version, and process uptime.
+- `pool`: network, capacity, reserved addresses, and available addresses.
+- `pending_operations` counts pending creates, revocations and PSK changes.
+  Preparing a PSK alone does not count as a pending change. The response
+  also includes the application version and process uptime.
 
 Rates sum per-peer counter deltas over the measured monotonic interval. They are
 `null` in the first sample or after peer membership/identity changes, server-key
@@ -863,8 +953,8 @@ probe succeeding does not verify your token; follow
    ```
 
    These selectors expose public identity/counters, not private keys. Do not
-   collect `wg show ... dump`, `wg showconf`, `.env`, private key files, or
-   credential-bearing creation responses in support logs.
+   collect `wg show ... dump`, `wg showconf`, `wg show ... preshared-keys`, `.env`,
+   key files, or credential-bearing creation/preparation responses in support logs.
 2. If the interface is missing or commands fail, correct host kernel support,
    capabilities, or the container configuration, then recreate with
    `docker compose up -d --no-build --force-recreate app` using the same data mount
@@ -951,7 +1041,7 @@ continue with reconciliation below; bootstrap itself does not restore inventory.
    recreation, start with the same complete data mount; SQLite recovers committed
    intent and reconciliation retries pending work.
 3. Stop competing owners if peers keep changing. SQLite owns the whole interface;
-   unmanaged peers are removed and managed `/32` assignments repaired. Editing
+   unmanaged peers are removed and managed `/32` assignments and PSKs repaired. Editing
    `peers.json`, `/config/wg_confs`, or manually running `wg set` does not change
    desired state. There is no manual reconciliation HTTP endpoint.
 4. Poll until the operation is `complete` and readiness is `200`. For deletion,
@@ -973,7 +1063,7 @@ replacement; repeatedly using new request keys can consume the pool.
      df -h "$WG_DATA_DIR"
      df -i "$WG_DATA_DIR"
      stat -c "%a %u:%g %n" "$WG_DATA_DIR"
-     for file in peers.sqlite3 peers.sqlite3.lock bootstrap.json server_private.key; do
+      for file in peers.sqlite3 peers.sqlite3.lock bootstrap.json server_private.key psk_master.key; do
        if [ -e "$WG_DATA_DIR/$file" ]; then
          stat -c "%a %u:%g %n" "$WG_DATA_DIR/$file"
        fi
@@ -1129,8 +1219,8 @@ volume. The suite has a 300-second deadline and removes its containers and volum
 
 The traffic smoke runner creates disposable server/client/target containers,
 networking, and a volume; checks authentication, `/v1` contracts, configuration
-templates, probes and metrics; applies the API-returned client configuration with
-`wg-quick`;
+templates, PSK activation/removal, probes and metrics; applies the API-returned
+PSK client configuration with `wg-quick`;
 checks a real WireGuard handshake, full-tunnel routing, configured DNS, and
 tunneled HTTP traffic/NAT using a controlled DNS/HTTP target on a separate network;
 checks stats/rates and CPU/RAM inside a server limited to 0.5 CPU and 256 MiB;
@@ -1167,7 +1257,9 @@ after upgrade, server identity, migration, durable pending create/delete recover
 after SIGKILL with an uncommitted SQLite transaction, same-image recreation,
 offline tar backup/restore into a new volume (bytes, modes and ownership),
 read-only/corrupt/incompatible-schema rejection and recovery, and rollback plus
-re-upgrade from the pre-upgrade checkpoint. Peer UUIDs/allocations, completed
+re-upgrade from the pre-upgrade checkpoint. It verifies a fresh handshake with
+the old client during PSK preparation and with its updated profile after
+activation. Peer UUIDs/allocations, completed
 deletion operations and credential-free idempotency replays survive candidate
 restoration. Deleted peers remain absent at each checkpoint. It has a 600-second
 deadline and removes all test containers, networks, archives and volumes on

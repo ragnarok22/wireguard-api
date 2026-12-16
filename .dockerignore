@@ -14,6 +14,15 @@
 coverage.xml
 htmlcov
 config
+**/psk_master.key
+**/server_private.key
+**/peers.sqlite3*
+client-create.json
+external-create.json
+psk-prepare.json
+client.conf
+client-updated.conf
+client-template.conf
 tests
 scripts
 dist

@@ -1,0 +1,243 @@
+"""PSK provisioning, backward-compatible upgrades and kernel recovery."""
+
+import hashlib
+import sqlite3
+from contextlib import closing
+from uuid import uuid4
+
+import pytest
+from conftest import public_key
+from fastapi.testclient import TestClient
+
+from api import create_app
+from errors import ConflictError, StorageError
+from models import PeerCreate
+from service import PeerService
+from stats import aggregate, sample_rates
+from storage import Store
+
+AUTH = {"X-API-Token": "test-secret"}
+GENERATED = PeerCreate(key_mode="generated")
+PLAIN = PeerCreate(key_mode="generated", use_psk=False)
+
+
+def restart(node, **overrides):
+    settings = node.settings.model_copy(update=overrides)
+    store = Store(node.store.path, settings.interface, str(settings.server_address))
+    restarted = PeerService(settings, store, node.backend)
+    restarted.initialize()
+    return restarted
+
+
+def test_sqlite_v1_upgrade_preserves_plain_pending_peer_and_original_retry(
+    http_node, http_kernel
+):
+    store = http_node.store
+    original = b'{"key_mode":"generated","public_key":null,"address":null}'
+    peer, op = store.create_peer(
+        public_key(9), "10.13.13.9", "old", hashlib.sha256(original).hexdigest()
+    )
+    with closing(sqlite3.connect(store.path)) as db, db:
+        db.execute("DROP TABLE peer_psks")
+        db.execute("UPDATE metadata SET version = 1")
+    node = restart(http_node)
+    for body in (GENERATED, PLAIN):
+        replay = node.create(body, "old")
+        assert replay.replayed and replay.client_config is None
+        assert replay.operation.id == op.id and replay.operation.status == "complete"
+        assert replay.peer.id == peer.id and replay.peer.address == peer.address
+        assert not replay.peer.psk_enabled and replay.peer.applied
+    assert "PresharedKey" not in node.template(peer.id)
+    assert not (node.settings.data_dir / "psk_master.key").exists()
+    assert not http_kernel.psks and http_kernel.generated_psks == 0
+    with pytest.raises(ConflictError):
+        node.create(PeerCreate(key_mode="generated", use_psk=True), "old")
+    new = node.create(GENERATED, "new")
+    assert new.peer.psk_enabled and http_kernel.generated_psks == 1
+    assert not node.get(peer.id).psk_enabled
+
+
+def test_default_is_only_for_new_peers_and_explicit_choices_override_it(
+    http_node, http_kernel
+):
+    first = http_node.create(GENERATED, "first")
+    with pytest.raises(ConflictError):
+        http_node.create(PLAIN, "first")
+    node = restart(http_node, psk_default=False)
+    assert node.create(GENERATED, "first").peer == first.peer
+    second = node.create(GENERATED, "second")
+    assert not second.peer.psk_enabled and "PresharedKey" not in second.client_config
+    third = node.create(PeerCreate(key_mode="generated", use_psk=True), "third")
+    assert third.peer.psk_enabled and third.peer.applied
+    assert len(set(http_kernel.psks.values())) == 2
+    assert (
+        restart(node, psk_default=True).create(GENERATED, "second").peer == second.peer
+    )
+    assert http_kernel.generated_psks == 2
+
+
+def test_staged_upgrade_is_one_time_peer_bound_and_reversible(http_node, http_kernel):
+    peer = http_node.create(PLAIN, "plain").peer
+    other = http_node.create(PLAIN, "other").peer
+    path = f"/v1/peers/{peer.id}/psk"
+    with TestClient(create_app(service=http_node)) as client:
+        prepared = client.post(path + "/prepare", headers=AUTH)
+        assert prepared.status_code == 200
+        assert prepared.headers["Cache-Control"] == "no-store"
+        config = prepared.json()["client_config"]
+        assert "PrivateKey = <YOUR_PRIVATE_KEY>" in config
+        assert f"Address = {peer.address}/32" in config
+        psk = public_key(3001)
+        assert f"PresharedKey = {psk}" in config
+        assert psk.encode() not in http_node.store.path.read_bytes()
+        assert client.post(path + "/prepare", headers=AUTH).status_code == 409
+        assert http_kernel.generated_psks == 1
+        body = {"preparation_id": prepared.json()["preparation_id"]}
+        wrong = f"/v1/peers/{other.id}/psk"
+        assert client.put(wrong, headers=AUTH, json=body).status_code == 409
+        assert (
+            client.put(path, headers=AUTH, json=body | {"psk": psk}).status_code == 422
+        )
+        http_node.initialize()
+        assert http_node.get(peer.id) == peer and http_node.is_ready()
+        assert http_kernel.psks == {}
+        for _ in range(2):
+            response = client.put(path, headers=AUTH, json=body)
+            assert response.status_code == 200
+            assert response.json() == peer.model_dump(mode="json") | {
+                "psk_enabled": True
+            }
+            assert psk not in response.text
+        assert http_kernel.psks == {peer.public_key: psk}
+        assert http_node.get(other.id) == other
+        assert client.post(path + "/prepare", headers=AUTH).status_code == 409
+        for url in (
+            "/metrics",
+            "/v1/stats",
+            "/v1/peers",
+            f"/v1/peers/{peer.id}/config-template",
+        ):
+            assert psk not in client.get(url, headers=AUTH).text
+        for _ in range(2):
+            response = client.delete(path, headers=AUTH)
+            assert response.status_code == 200
+            assert response.json() == peer.model_dump(mode="json")
+        assert not http_kernel.psks
+        assert client.put(path, headers=AUTH, json=body).status_code == 409
+
+
+def test_lost_preparation_can_be_discarded_and_cannot_activate_replacement(
+    http_node, http_kernel
+):
+    peer = http_node.create(PLAIN, "plain").peer
+    old = http_node.prepare_psk(peer.id)
+    assert http_node.change_psk(peer.id, None) == peer
+    new = http_node.prepare_psk(peer.id)
+    assert old.client_config != new.client_config
+    with pytest.raises(ConflictError):
+        http_node.change_psk(peer.id, old.preparation_id)
+    assert http_node.get(peer.id) == peer and not http_kernel.psks
+    assert http_node.change_psk(peer.id, new.preparation_id).applied
+
+
+def test_psk_change_is_durable_when_wireguard_unavailable(http_node, http_kernel):
+    peer = http_node.create(PLAIN, "plain").peer
+    path = f"/v1/peers/{peer.id}/psk"
+    prepared = http_node.prepare_psk(peer.id)
+    body = {"preparation_id": str(prepared.preparation_id)}
+    with TestClient(create_app(service=http_node)) as client:
+        http_kernel.fail_add = True
+        response = client.put(path, headers=AUTH, json=body)
+        assert response.status_code == 202 and response.headers["Retry-After"] == "5"
+        assert response.headers["Location"] == f"/v1/peers/{peer.id}"
+        assert response.json()["psk_enabled"] and not response.json()["applied"]
+        assert http_node.store.pending_count() == 1 and not http_node.is_ready()
+    http_kernel.fail_add = False
+    restarted = restart(http_node)
+    assert restarted.is_ready() and restarted.get(peer.id).applied
+    assert http_kernel.psks[peer.public_key] in prepared.client_config
+    with TestClient(create_app(service=restarted)) as client:
+        http_kernel.fail_observe = True
+        response = client.delete(path, headers=AUTH)
+        assert response.status_code == 202 and not response.json()["psk_enabled"]
+        assert client.put(path, headers=AUTH, json=body).status_code == 409
+        http_kernel.fail_observe = False
+        restarted.reconcile()
+        assert restarted.is_ready() and restarted.get(peer.id) == peer
+        assert not http_kernel.psks
+
+
+def test_pending_peer_cannot_prepare_or_activate_and_delete_cleans_keys(
+    http_node, http_kernel
+):
+    http_kernel.fail_add = True
+    created = http_node.create(GENERATED, "pending")
+    assert created.operation.status == "pending"
+    assert f"PresharedKey = {public_key(3001)}" in created.client_config
+    assert http_node.create(GENERATED, "pending").client_config is None
+    peer = created.peer
+    with pytest.raises(ConflictError):
+        http_node.prepare_psk(peer.id)
+    http_kernel.fail_remove = True
+    http_node.delete(peer.id)
+    with pytest.raises(ConflictError):
+        http_node.change_psk(peer.id, uuid4())
+    http_kernel.fail_remove = False
+    http_node.reconcile()
+    assert http_node.is_ready()
+    with closing(sqlite3.connect(http_node.store.path)) as db:
+        assert db.execute("SELECT count(*) FROM peer_psks").fetchone() == (0,)
+    assert http_node.operation(created.operation.id).status == "cancelled"
+
+
+def test_drift_detects_wrong_missing_and_unexpected_psks(http_node, http_kernel):
+    peer = http_node.create(GENERATED, "secured").peer
+    plain = http_node.create(PLAIN, "plain").peer
+    expected = dict(http_kernel.psks)
+    for altered in (
+        {peer.public_key: public_key(999)},
+        {},
+        {plain.public_key: public_key(8)},
+    ):
+        http_kernel.psks = altered
+        assert not http_node.is_ready() and not http_node.get(peer.id).applied
+        sample = http_node.stats_sample()
+        stats = aggregate(sample_rates(sample, None), http_node.settings, 0, 1, 180)
+        assert stats.peers.applied == (0 if plain.public_key in altered else 1)
+        http_node.reconcile()
+        assert http_node.is_ready() and http_kernel.psks == expected
+    assert http_kernel.generated_psks == 1
+
+
+@pytest.mark.parametrize("damage", ["missing", "changed", "sealed", "digest"])
+def test_tampering_blocks_startup_without_rekey_or_kernel_mutation(
+    http_node, http_kernel, damage
+):
+    peer = http_node.create(GENERATED, "one").peer
+    store = http_node.store
+    master = store.path.with_name("psk_master.key")
+    assert master.stat().st_mode & 0o777 == 0o600
+    record = store.get_peer(peer.id)
+    events = list(http_kernel.events)
+    if damage == "missing":
+        master.unlink()
+    elif damage == "changed":
+        master.write_text(public_key(111))
+    else:
+        with closing(sqlite3.connect(store.path)) as db, db:
+            db.execute(
+                "UPDATE peer_psks SET sealed = zeroblob(72)"
+                if damage == "sealed"
+                else "UPDATE peer_psks SET digest = zeroblob(32)"
+            )
+    with pytest.raises(StorageError) as exc:
+        restart(http_node)
+    assert http_kernel.psks[peer.public_key] not in str(exc.value)
+    assert http_kernel.events == events
+    with pytest.raises(StorageError):
+        store.peer_psk(record)
+    with pytest.raises(StorageError):
+        http_node.create(GENERATED, "two")
+    assert store.find_request("two") is None
+    if damage == "missing":
+        assert not master.exists()

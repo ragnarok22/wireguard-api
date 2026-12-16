@@ -622,6 +622,29 @@ class LifecycleSmoke:
             "identity and connectivity passed"
         )
 
+        self.stage = "opt-in PSK migration of the original client"
+        peer = remigrated[0]
+        path = f"/v1/peers/{peer['id']}/psk"
+        status, content = self.request(f"{path}/prepare", "POST")
+        assert status == 200
+        prepared = json.loads(content)
+        assert "PresharedKey = " in prepared["client_config"]
+        assert not self.peers()[0]["psk_enabled"]
+        self.configure_client(reconnect=True)
+        status, content = self.request(
+            path, "PUT", {"preparation_id": prepared["preparation_id"]}
+        )
+        updated = json.loads(content)
+        assert status == 200 and updated["applied"] and updated["psk_enabled"]
+        assert updated["id"] == peer["id"] and updated["address"] == peer["address"]
+        assert updated["public_key"] == self.active_key
+        self.command("exec", self.client, "wg-quick", "down", "/tmp/wgc.conf")
+        self.client_config = prepared["client_config"].replace(
+            "<YOUR_PRIVATE_KEY>", active["private_key"]
+        )
+        self.configure_client()
+        print("Original client reconnected with a PSK and its retained private key")
+
     def cleanup(self) -> None:
         for args in (
             (

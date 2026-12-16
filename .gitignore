@@ -130,3 +130,14 @@ dmypy.json
 .idea/
 
 config/
+
+# Node secrets and credential-bearing files from the provisioning examples
+psk_master.key
+server_private.key
+peers.sqlite3*
+/client-create.json
+/external-create.json
+/psk-prepare.json
+/client.conf
+/client-updated.conf
+/client-template.conf
