@@ -59,6 +59,7 @@ source = [
     "legacy", "settings", "models", "service", "errors", "keys", "configuration",
     "version", "bootstrap", "scripts.release_metadata",
     "stats", "cgroups", "system_info", "telemetry", "psk", "network_metrics",
+    "networking", "commands",
 ]
 
 [tool.coverage.report]

@@ -32,6 +32,7 @@ from models import (
     PskPreparation,
     ServerView,
 )
+from networking import client_address
 from settings import Settings
 from stats import VpnSample
 from storage import OperationRecord, PeerRecord, Store
@@ -103,10 +104,7 @@ class PeerService:
             state=record.state,
             created_at=record.created_at,
             psk_enabled=record.psk_digest is not None,
-            applied=record.state == "active"
-            and not record.psk_pending
-            and snapshot is not None
-            and snapshot.matches(record),
+            applied=snapshot is not None and snapshot.is_applied(record),
             observation=None
             if snapshot is None
             else snapshot.peers.get(record.public_key),
@@ -216,15 +214,15 @@ class PeerService:
     def _address(self, requested: IPv4Address | None) -> str:
         server = self.settings.server_address
         if requested is not None:
-            if requested not in server.network or requested in (
-                server.ip,
-                server.network.network_address,
-                server.network.broadcast_address,
-            ):
-                raise InputError("Address must be a usable client IP inside the pool")
-            if self.store.is_address_reserved(str(requested)):
+            try:
+                address = client_address(str(requested), server)
+            except ValueError:
+                raise InputError(
+                    "Address must be a usable client IP inside the pool"
+                ) from None
+            if self.store.is_address_reserved(address):
                 raise AddressAlreadyReservedError()
-            return str(requested)
+            return address
         reserved = self.store.reserved_addresses()
         for address in server.network.hosts():
             if address != server.ip and str(address) not in reserved:
@@ -366,7 +364,7 @@ class PeerService:
 
     def server(self) -> ServerView:
         reserved = self.store.peer_count()
-        capacity = self.settings.server_address.network.num_addresses - 3
+        capacity = self.settings.pool_capacity
         return ServerView(
             public_key=self.snapshot().public_key,
             endpoint=self.settings.server_endpoint,

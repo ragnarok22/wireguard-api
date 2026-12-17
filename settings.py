@@ -7,15 +7,27 @@ from pathlib import Path
 from typing import Annotated, Self
 
 from dotenv import load_dotenv
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    SecretStr,
+    field_validator,
+)
+
+from networking import is_interface_name
 
 Mtu = Annotated[int, Field(ge=576, le=9000)]
 
 
 def interface_name(value: str) -> str:
-    if re.fullmatch(r"[A-Za-z0-9_.][A-Za-z0-9_.-]{0,14}", value) is None:
+    if not is_interface_name(value):
         raise ValueError("Expected a Linux interface name of at most 15 characters")
     return value
+
+
+InterfaceName = Annotated[str, AfterValidator(interface_name)]
 
 
 class Settings(BaseModel):
@@ -25,7 +37,7 @@ class Settings(BaseModel):
 
     api_token: SecretStr
     server_endpoint: str
-    interface: str = "wg0"
+    interface: InterfaceName = "wg0"
     server_address: IPv4Interface = IPv4Interface("10.13.13.1/24")
     listen_port: int = Field(default=51820, ge=1, le=65535)
     mtu: Mtu = 1420
@@ -34,7 +46,7 @@ class Settings(BaseModel):
     psk_default: bool = True
     data_dir: Path = Path("/config")
     dns: IPv4Address = IPv4Address("1.1.1.1")
-    egress_interface: str | None = None
+    egress_interface: InterfaceName | None = None
     command_timeout: float = Field(default=5, gt=0, le=60)
     reconcile_interval: float = Field(default=5, gt=0, le=300)
     snapshot_ttl: float = Field(default=1, ge=0, le=30)
@@ -48,15 +60,10 @@ class Settings(BaseModel):
             raise ValueError("API_TOKEN must be a nonempty, non-default secret")
         return value
 
-    @field_validator("interface")
-    @classmethod
-    def valid_interface(cls, value: str) -> str:
-        return interface_name(value)
-
-    @field_validator("egress_interface")
-    @classmethod
-    def valid_egress(cls, value: str | None) -> str | None:
-        return None if value is None else interface_name(value)
+    @property
+    def pool_capacity(self) -> int:
+        """Exclude the network address, broadcast address and server."""
+        return self.server_address.network.num_addresses - 3
 
     @field_validator("client_mtu", mode="before")
     @classmethod

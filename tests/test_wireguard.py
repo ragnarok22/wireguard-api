@@ -30,7 +30,7 @@ def wg():
 @pytest.fixture()
 def run(monkeypatch):
     mock = Mock(return_value=subprocess.CompletedProcess([], 0, stdout=HEADER))
-    monkeypatch.setattr("wireguard.subprocess.run", mock)
+    monkeypatch.setattr(subprocess, "run", mock)
     return mock
 
 
@@ -78,7 +78,7 @@ def test_run_uses_bounded_argument_list_and_preserves_output(wg, run):
         subprocess.TimeoutExpired([PRIVATE_KEY], 1.25, output=PSK, stderr=PRIVATE_KEY),
     ],
 )
-@pytest.mark.parametrize("operation", ["snapshot", "list_peers", "gen_keys", "gen_psk"])
+@pytest.mark.parametrize("operation", ["snapshot", "gen_keys", "gen_psk"])
 def test_failed_observation_is_not_a_successful_empty_inventory(
     wg, run, caplog, error, operation
 ):
@@ -112,7 +112,6 @@ def test_snapshot_is_typed_and_never_exports_private_or_preshared_keys(wg, run):
     )
     assert PRIVATE_KEY not in repr(asdict(snapshot))
     assert PSK not in repr(asdict(snapshot))
-    assert wg.list_peers() == snapshot.peers
     with pytest.raises(FrozenInstanceError):
         snapshot.public_key = OTHER_KEY
     with pytest.raises(FrozenInstanceError):

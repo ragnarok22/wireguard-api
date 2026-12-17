@@ -1,0 +1,29 @@
+name: Prepare native v0.4.2 upgrade baseline
+description: Prepare wireguard-api:baseline-0.4.2 for native lifecycle checks.
+inputs:
+  platform:
+    description: Native Docker platform of the runner
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        PLATFORM: ${{ inputs.platform }}
+      run: |
+        case "$PLATFORM" in
+          linux/amd64)
+            BASELINE=ragnarok22/wireguard-api@sha256:58e3deafcc1592a67061a3a1aa86f7c87074a33977e8a4d7e3eddc30baeb9503
+            docker pull --platform "$PLATFORM" "$BASELINE"
+            docker tag "$BASELINE" wireguard-api:baseline-0.4.2
+            ;;
+          linux/arm64)
+            # v0.4.2 was published only for amd64. Build its exact source natively.
+            git archive --format=tar d4d5bd8a162b8ee57c3dc3bcaeeb57fab5147aae |
+              docker build --platform "$PLATFORM" --tag wireguard-api:baseline-0.4.2 -
+            ;;
+          *)
+            echo "Unsupported baseline platform" >&2
+            exit 1
+            ;;
+        esac

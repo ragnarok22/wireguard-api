@@ -105,7 +105,7 @@ def aggregate(reading: StatsReading, settings: Settings) -> VpnSummary:
         for peer in observed.values()
         if peer.latest_handshake is not None
     )
-    capacity = settings.server_address.network.num_addresses - 3
+    capacity = settings.pool_capacity
     return VpnSummary(
         sample=sample,
         interval_seconds=reading.interval_seconds,
@@ -114,12 +114,7 @@ def aggregate(reading: StatsReading, settings: Settings) -> VpnSummary:
             active=sum(record.state == "active" for record in records),
             pending=sum(record.state == "pending" for record in records),
             deleting=sum(record.state == "deleting" for record in records),
-            applied=sum(
-                record.state == "active"
-                and not record.psk_pending
-                and sample.snapshot.matches(record)
-                for record in records
-            ),
+            applied=sum(sample.snapshot.is_applied(record) for record in records),
             observed=len(observed),
             unmanaged=len(observed.keys() - keys),
         ),

@@ -7,8 +7,10 @@ import subprocess
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from commands import run_command
 from errors import WireGuardError
 from keys import validate_key
+from networking import is_interface_name
 from psk import psk_digest, validate_psk
 
 if TYPE_CHECKING:
@@ -41,6 +43,11 @@ class Snapshot:
             and self.psk_digests.get(record.public_key) == record.psk_digest
         )
 
+    def is_applied(self, record: PeerRecord) -> bool:
+        return (
+            record.state == "active" and not record.psk_pending and self.matches(record)
+        )
+
 
 def _unsigned(value: str) -> int:
     if re.fullmatch(r"[0-9]+", value) is None:
@@ -50,7 +57,7 @@ def _unsigned(value: str) -> int:
 
 class WireGuard:
     def __init__(self, interface: str = "wg0", timeout: float = 5.0) -> None:
-        if re.fullmatch(r"[A-Za-z0-9_.][A-Za-z0-9_.-]{0,14}", interface) is None:
+        if not is_interface_name(interface):
             raise WireGuardError("Invalid WireGuard interface")
         if not math.isfinite(timeout) or timeout <= 0:
             raise WireGuardError("Invalid WireGuard timeout")
@@ -59,19 +66,10 @@ class WireGuard:
 
     def _run(self, command: list[str], input_text: str | None = None) -> str:
         try:
-            result = subprocess.run(
-                command,
-                input=input_text,
-                check=True,
-                capture_output=True,
-                text=True,
-                timeout=self.timeout,
-                shell=False,
-            )
+            return run_command(command, timeout=self.timeout, input_text=input_text)
         except subprocess.CalledProcessError, OSError, subprocess.TimeoutExpired:
             # Subprocess exceptions can contain keys in command, input, or output.
             raise WireGuardError("WireGuard command failed") from None
-        return result.stdout
 
     def snapshot(self) -> Snapshot:
         output = self._run(["wg", "show", self.interface, "dump"])
@@ -125,9 +123,6 @@ class WireGuard:
             return Snapshot(public_key, peers, digests)
         except ValueError:
             raise WireGuardError("Invalid WireGuard dump") from None
-
-    def list_peers(self) -> dict[str, PeerStats]:
-        return self.snapshot().peers
 
     def gen_keys(self) -> tuple[str, str]:
         try:

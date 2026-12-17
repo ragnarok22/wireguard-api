@@ -7,7 +7,6 @@ deliberately has no peer foreign key: successful deletion retains that history.
 
 import ipaddress
 import os
-import re
 import sqlite3
 import time
 from collections.abc import Generator
@@ -26,7 +25,8 @@ from errors import (
     StorageError,
 )
 from keys import validate_key
-from legacy import client_address, read_legacy
+from legacy import read_legacy
+from networking import client_address, is_interface_name
 from psk import load_cipher, psk_digest, seal, unseal
 from storage_lock import StorageLock
 
@@ -117,8 +117,7 @@ class Store:
     ) -> None:
         self.path = path.absolute()
         self._master_path = self.path.with_name("psk_master.key")
-        # Match Settings without coupling persistence to its environment loader.
-        if re.fullmatch(r"[A-Za-z0-9_.][A-Za-z0-9_.-]{0,14}", interface) is None:
+        if not is_interface_name(interface):
             raise StorageError("Invalid storage interface name")
         self.interface = interface
         try:

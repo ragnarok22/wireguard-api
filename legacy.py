@@ -6,19 +6,7 @@ from pathlib import Path
 
 from errors import StorageError
 from keys import validate_key
-
-
-def client_address(address: str, server: IPv4Interface) -> str:
-    """Normalize one usable IPv4 /32 in the server's client pool."""
-    client = IPv4Interface(address)
-    network = server.network
-    if (
-        client.network.prefixlen != 32
-        or client.ip not in network
-        or client.ip in (server.ip, network.network_address, network.broadcast_address)
-    ):
-        raise ValueError("Expected an available IPv4 client address")
-    return str(client.ip)
+from networking import client_address
 
 
 def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:

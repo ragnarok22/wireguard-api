@@ -1,12 +1,13 @@
 """The sole owner of container interface, server identity, and IPv4 forwarding."""
 
 import json
-import re
 import subprocess
 from typing import TYPE_CHECKING, Any
 
+from commands import run_command
 from errors import ControlPlaneError, WireGuardError
 from keys import publish_private, read_private, validate_key
+from networking import is_interface_name
 
 if TYPE_CHECKING:
     from settings import Settings
@@ -18,15 +19,7 @@ class _Commands:
 
     def run(self, args: list[str], input_text: str | None = None) -> str:
         try:
-            return subprocess.run(
-                args,
-                input=input_text,
-                check=True,
-                capture_output=True,
-                text=True,
-                timeout=self.timeout,
-                shell=False,
-            ).stdout
+            return run_command(args, timeout=self.timeout, input_text=input_text)
         except subprocess.CalledProcessError as error:
             # Only iptables -C's documented "rule absent" exit is recoverable.
             if args[0] == "iptables" and "-C" in args and error.returncode == 1:
@@ -80,16 +73,6 @@ def _identity(settings: Settings, commands: _Commands) -> tuple[str, str]:
         raise ControlPlaneError("Invalid or inaccessible bootstrap identity") from None
 
 
-def _interface_name(value: object, interface: str) -> str:
-    if (
-        not isinstance(value, str)
-        or re.fullmatch(r"[A-Za-z0-9_.][A-Za-z0-9_.-]{0,14}", value) is None
-        or value == interface
-    ):
-        raise ControlPlaneError("Invalid bootstrap egress interface")
-    return value
-
-
 def bootstrap(settings: Settings) -> None:
     """Ensure the configured identity and network, repairing partial startup.
 
@@ -132,13 +115,14 @@ def bootstrap(settings: Settings) -> None:
     if current not in ("(none)", public):
         raise ControlPlaneError("Bootstrap interface key mismatch")
 
-    if settings.egress_interface is None:
+    egress = settings.egress_interface
+    if egress is None:
         routes = commands.json(["ip", "-j", "route", "get", "1.1.1.1"])
         if len(routes) != 1:
             raise ControlPlaneError("No unambiguous bootstrap egress route")
-        egress = _interface_name(routes[0].get("dev"), interface)
-    else:
-        egress = _interface_name(settings.egress_interface, interface)
+        egress = routes[0].get("dev")
+    if not is_interface_name(egress) or egress == interface:
+        raise ControlPlaneError("Invalid bootstrap egress interface")
     if not any(link.get("ifname") == egress for link in links):
         raise ControlPlaneError("Bootstrap egress interface does not exist")
 
