@@ -6,7 +6,7 @@ from contextlib import closing
 from uuid import uuid4
 
 import pytest
-from conftest import public_key
+from conftest import assert_error, public_key
 from fastapi.testclient import TestClient
 
 from api import create_app
@@ -90,11 +90,15 @@ def test_staged_upgrade_is_one_time_peer_bound_and_reversible(http_node, http_ke
         psk = public_key(3001)
         assert f"PresharedKey = {psk}" in config
         assert psk.encode() not in http_node.store.path.read_bytes()
-        assert client.post(path + "/prepare", headers=AUTH).status_code == 409
+        duplicate = client.post(path + "/prepare", headers=AUTH)
+        assert_error(duplicate, 409, "psk_already_prepared")
+        assert psk not in duplicate.text
         assert http_kernel.generated_psks == 1
         body = {"preparation_id": prepared.json()["preparation_id"]}
         wrong = f"/v1/peers/{other.id}/psk"
-        assert client.put(wrong, headers=AUTH, json=body).status_code == 409
+        mismatch = client.put(wrong, headers=AUTH, json=body)
+        assert_error(mismatch, 409, "psk_preparation_mismatch")
+        assert body["preparation_id"] not in mismatch.text
         assert (
             client.put(path, headers=AUTH, json=body | {"psk": psk}).status_code == 422
         )
@@ -110,7 +114,9 @@ def test_staged_upgrade_is_one_time_peer_bound_and_reversible(http_node, http_ke
             assert psk not in response.text
         assert http_kernel.psks == {peer.public_key: psk}
         assert http_node.get(other.id) == other
-        assert client.post(path + "/prepare", headers=AUTH).status_code == 409
+        assert_error(
+            client.post(path + "/prepare", headers=AUTH), 409, "psk_already_enabled"
+        )
         for url in (
             "/metrics",
             "/v1/stats",
@@ -123,7 +129,9 @@ def test_staged_upgrade_is_one_time_peer_bound_and_reversible(http_node, http_ke
             assert response.status_code == 200
             assert response.json() == peer.model_dump(mode="json")
         assert not http_kernel.psks
-        assert client.put(path, headers=AUTH, json=body).status_code == 409
+        assert_error(
+            client.put(path, headers=AUTH, json=body), 409, "psk_preparation_mismatch"
+        )
 
 
 def test_lost_preparation_can_be_discarded_and_cannot_activate_replacement(
@@ -152,6 +160,9 @@ def test_psk_change_is_durable_when_wireguard_unavailable(http_node, http_kernel
         assert response.headers["Location"] == f"/v1/peers/{peer.id}"
         assert response.json()["psk_enabled"] and not response.json()["applied"]
         assert http_node.store.pending_count() == 1 and not http_node.is_ready()
+        assert_error(
+            client.post(path + "/prepare", headers=AUTH), 409, "psk_change_pending"
+        )
     http_kernel.fail_add = False
     restarted = restart(http_node)
     assert restarted.is_ready() and restarted.get(peer.id).applied
@@ -160,7 +171,12 @@ def test_psk_change_is_durable_when_wireguard_unavailable(http_node, http_kernel
         http_kernel.fail_observe = True
         response = client.delete(path, headers=AUTH)
         assert response.status_code == 202 and not response.json()["psk_enabled"]
-        assert client.put(path, headers=AUTH, json=body).status_code == 409
+        assert_error(
+            client.post(path + "/prepare", headers=AUTH), 409, "psk_change_pending"
+        )
+        assert_error(
+            client.put(path, headers=AUTH, json=body), 409, "psk_preparation_mismatch"
+        )
         http_kernel.fail_observe = False
         restarted.reconcile()
         assert restarted.is_ready() and restarted.get(peer.id) == peer

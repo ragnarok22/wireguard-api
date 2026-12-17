@@ -17,7 +17,14 @@ from pathlib import Path
 from typing import Literal
 from uuid import UUID, uuid4
 
-from errors import ConflictError, NotFoundError, StorageError
+from errors import (
+    AddressAlreadyReservedError,
+    IdempotencyKeyMismatchError,
+    NotFoundError,
+    PskPreparationMismatchError,
+    PublicKeyAlreadyExistsError,
+    StorageError,
+)
 from keys import validate_key
 from legacy import client_address, read_legacy
 from psk import load_cipher, psk_digest, seal, unseal
@@ -340,21 +347,29 @@ class Store:
     ) -> tuple[PeerRecord, OperationRecord]:
         validate_key(public_key)
         address = client_address(address, self._server)
-        try:
-            with self._connection(write=True) as connection:
-                peer, operation = self._insert_peer(
-                    connection, public_key, address, request_key, fingerprint
-                )
-                if psk is not None:
-                    digest = self._insert_psk(connection, peer, psk, None)
-                    peer = replace(peer, psk_status="enabled", psk_digest=digest)
-                return peer, operation
-        except StorageError as exc:
-            if isinstance(exc.__cause__, sqlite3.IntegrityError):
-                raise ConflictError(
-                    "Peer key, address or request key already reserved"
-                ) from exc
-            raise
+        with self._connection(write=True) as connection:
+            # BEGIN IMMEDIATE keeps these reservations stable through both inserts.
+            # Unrelated constraint failures remain storage errors.
+            used_request, reserved_address, used_key = connection.execute(
+                """SELECT
+                    EXISTS(SELECT 1 FROM operations WHERE request_key = ?),
+                    EXISTS(SELECT 1 FROM peers WHERE address = ?),
+                    EXISTS(SELECT 1 FROM peers WHERE public_key = ?)""",
+                (request_key, address, public_key),
+            ).fetchone()
+            if used_request:
+                raise IdempotencyKeyMismatchError()
+            if reserved_address:
+                raise AddressAlreadyReservedError()
+            if used_key:
+                raise PublicKeyAlreadyExistsError()
+            peer, operation = self._insert_peer(
+                connection, public_key, address, request_key, fingerprint
+            )
+            if psk is not None:
+                digest = self._insert_psk(connection, peer, psk, None)
+                peer = replace(peer, psk_status="enabled", psk_digest=digest)
+            return peer, operation
 
     def _insert_psk(
         self,
@@ -410,7 +425,7 @@ class Store:
                     (peer_id, str(preparation_id)),
                 )
                 if not result.rowcount:
-                    raise ConflictError("No matching PSK preparation")
+                    raise PskPreparationMismatchError()
             else:
                 connection.execute(
                     "DELETE FROM peer_psks WHERE peer_id = ? AND status = 'prepared'",

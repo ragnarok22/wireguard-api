@@ -10,10 +10,9 @@ from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
-from conftest import HTTPWireGuard, public_key
+from conftest import HTTPWireGuard, assert_error, public_key
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from httpx2 import Response
 
 import api
 from errors import StorageError, WireGuardError
@@ -36,13 +35,6 @@ def app(http_node: PeerService) -> FastAPI:
 def client(app: FastAPI) -> Iterator[TestClient]:
     with TestClient(app) as client:
         yield client
-
-
-def assert_error(response: Response, status: int, code: str) -> None:
-    assert response.status_code == status
-    assert set(response.json()) == {"code", "detail"}
-    assert response.json()["code"] == code
-    assert isinstance(response.json()["detail"], str)
 
 
 @pytest.mark.parametrize(
@@ -227,8 +219,27 @@ def test_generated_creation_defaults_replay_and_one_time_credentials(
         headers=CREATE_HEADERS,
         json={"key_mode": "generated", "address": "10.13.13.3"},
     )
-    assert_error(conflict, 409, "conflict")
+    assert_error(conflict, 409, "idempotency_key_mismatch")
+    assert CREATE_HEADERS["Idempotency-Key"] not in conflict.text
     assert http_kernel.generated == 1 and http_kernel.events == events
+
+
+def test_peer_reservation_conflicts(
+    client: TestClient, http_kernel: HTTPWireGuard
+) -> None:
+    body = {"key_mode": "external", "public_key": public_key(10)}
+    created = client.post("/v1/peers", headers=CREATE_HEADERS, json=body)
+    assert created.status_code == 201
+    address = created.json()["peer"]["address"]
+    headers = AUTH | {"Idempotency-Key": "request-2"}
+    reserved = client.post(
+        "/v1/peers", headers=headers, json={"key_mode": "generated", "address": address}
+    )
+    assert_error(reserved, 409, "address_already_reserved")
+    duplicate = client.post("/v1/peers", headers=headers, json=body)
+    assert_error(duplicate, 409, "public_key_already_exists")
+    assert body["public_key"] not in duplicate.text
+    assert http_kernel.events == [("add", body["public_key"])]
 
 
 def test_created_response_reuses_verified_observation(
@@ -334,6 +345,11 @@ def test_pending_creation_replay_and_recovery(
     assert body["operation"]["error"] == "wireguard_unavailable"
     assert body["private_key"] and body["client_config"]
     assert "Private subprocess" not in response.text
+    assert_error(
+        client.post(response.headers["Location"] + "/psk/prepare", headers=AUTH),
+        409,
+        "peer_not_active",
+    )
     replay = client.post(
         "/v1/peers", headers=CREATE_HEADERS, json={"key_mode": "generated"}
     )
@@ -375,6 +391,10 @@ def test_pending_delete_operation_location_and_recovery(
     assert "Private subprocess" not in response.text
     assert client.get(location, headers=AUTH).json()["state"] == "deleting"
     assert client.delete(location, headers=AUTH).json()["id"] == response.json()["id"]
+    replay = client.post(
+        "/v1/peers", headers=CREATE_HEADERS, json={"key_mode": "generated"}
+    )
+    assert_error(replay, 409, "idempotency_peer_revoked")
     http_kernel.fail_remove = False
     http_node.reconcile()
     assert (
@@ -382,6 +402,10 @@ def test_pending_delete_operation_location_and_recovery(
         == "complete"
     )
     assert_error(client.get(location, headers=AUTH), 404, "not_found")
+    replay = client.post(
+        "/v1/peers", headers=CREATE_HEADERS, json={"key_mode": "generated"}
+    )
+    assert_error(replay, 409, "idempotency_peer_revoked")
 
 
 def test_pagination_uses_uuid_cursor_and_bounded_limit(client: TestClient) -> None:
@@ -547,6 +571,35 @@ def test_openapi_exact_response_models_and_error_schema(app: FastAPI) -> None:
     )
     assert header["required"] and header["in"] == "header"
     assert not any(path.startswith("/peers") for path in paths)
+
+
+def test_openapi_conflict_examples_by_operation(app: FastAPI) -> None:
+    paths = app.openapi()["paths"]
+    psk = "/v1/peers/{peer_id}/psk"
+    expected = {
+        ("/v1/peers", "post"): {
+            "address_pool_exhausted",
+            "address_already_reserved",
+            "public_key_already_exists",
+            "idempotency_key_mismatch",
+            "idempotency_peer_revoked",
+        },
+        (psk + "/prepare", "post"): {
+            "peer_not_active",
+            "psk_already_prepared",
+            "psk_already_enabled",
+            "psk_change_pending",
+        },
+        (psk, "put"): {"peer_not_active", "psk_preparation_mismatch"},
+        (psk, "delete"): {"peer_not_active"},
+    }
+    for (path, method), codes in expected.items():
+        content = paths[path][method]["responses"]["409"]["content"]
+        examples = content["application/json"]["examples"]
+        assert set(examples) == codes
+        for code, example in examples.items():
+            assert example["value"]["code"] == code
+            assert example["value"]["detail"]
 
 
 def test_import_does_not_load_settings_or_construct_storage(

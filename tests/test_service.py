@@ -498,9 +498,11 @@ def test_pool_exhaustion_is_409(tmp_path: Path) -> None:
     )
     node.initialize()
     assert create(node).peer.address == "10.0.0.2"
-    with pytest.raises(ConflictError, match="exhausted") as exc:
+    with pytest.raises(ConflictError) as exc:
         create(node, "second")
     assert exc.value.status_code == 409
+    assert exc.value.code == "address_pool_exhausted"
+    assert str(exc.value) == "No available addresses in the VPN pool"
     server = node.server()
     assert (server.capacity, server.reserved, server.available) == (1, 1, 0)
     assert server.endpoint == "node.example.org:51820"

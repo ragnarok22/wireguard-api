@@ -21,6 +21,60 @@ class TelemetryError(ControlPlaneError):
 class ConflictError(ControlPlaneError):
     status_code = 409
     code = "conflict"
+    default_detail = "Conflict"
+
+    def __init__(self, detail: str | None = None) -> None:
+        super().__init__(detail or self.default_detail)
+
+
+class AddressPoolExhaustedError(ConflictError):
+    code = "address_pool_exhausted"
+    default_detail = "No available addresses in the VPN pool"
+
+
+class AddressAlreadyReservedError(ConflictError):
+    code = "address_already_reserved"
+    default_detail = "Client address is already reserved"
+
+
+class PublicKeyAlreadyExistsError(ConflictError):
+    code = "public_key_already_exists"
+    default_detail = "A peer with this public key already exists"
+
+
+class IdempotencyKeyMismatchError(ConflictError):
+    code = "idempotency_key_mismatch"
+    default_detail = "Idempotency key was used for a different request"
+
+
+class IdempotencyPeerRevokedError(ConflictError):
+    code = "idempotency_peer_revoked"
+    default_detail = "The original peer has been revoked or is being deleted"
+
+
+class PeerNotActiveError(ConflictError):
+    code = "peer_not_active"
+    default_detail = "Only active peers can change PSK settings"
+
+
+class PskAlreadyPreparedError(ConflictError):
+    code = "psk_already_prepared"
+    default_detail = "A PSK has already been prepared for this peer"
+
+
+class PskAlreadyEnabledError(ConflictError):
+    code = "psk_already_enabled"
+    default_detail = "A PSK is already enabled for this peer"
+
+
+class PskChangePendingError(ConflictError):
+    code = "psk_change_pending"
+    default_detail = "A PSK change is pending for this peer"
+
+
+class PskPreparationMismatchError(ConflictError):
+    code = "psk_preparation_mismatch"
+    default_detail = "No matching PSK preparation"
 
 
 class NotFoundError(ControlPlaneError):

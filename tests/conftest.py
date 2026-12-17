@@ -4,6 +4,7 @@ import base64
 from pathlib import Path
 
 import pytest
+from httpx2 import Response
 from pydantic import SecretStr
 
 from errors import WireGuardError
@@ -16,6 +17,13 @@ from wireguard import PeerStats, Snapshot, WireGuard
 
 def public_key(number: int) -> str:
     return base64.b64encode(number.to_bytes(32, "big")).decode("ascii")
+
+
+def assert_error(response: Response, status: int, code: str) -> None:
+    assert response.status_code == status
+    assert set(response.json()) == {"code", "detail"}
+    assert response.json()["code"] == code
+    assert isinstance(response.json()["detail"], str)
 
 
 class HTTPWireGuard(WireGuard):

@@ -10,10 +10,17 @@ from uuid import UUID
 
 from configuration import client_config
 from errors import (
-    ConflictError,
+    AddressAlreadyReservedError,
+    AddressPoolExhaustedError,
     ControlPlaneError,
+    IdempotencyKeyMismatchError,
+    IdempotencyPeerRevokedError,
     InputError,
     NotFoundError,
+    PeerNotActiveError,
+    PskAlreadyEnabledError,
+    PskAlreadyPreparedError,
+    PskChangePendingError,
     StorageError,
     WireGuardError,
 )
@@ -217,12 +224,12 @@ class PeerService:
             ):
                 raise InputError("Address must be a usable client IP inside the pool")
             if str(requested) in reserved:
-                raise ConflictError("Client address is already reserved")
+                raise AddressAlreadyReservedError()
             return str(requested)
         for address in server.network.hosts():
             if address != server.ip and str(address) not in reserved:
                 return str(address)
-        raise ConflictError("The client address pool is exhausted")
+        raise AddressPoolExhaustedError()
 
     def create(self, request: PeerCreate, request_key: str) -> CreateResult:
         # Preserve the original JSON fingerprint for peers created without a PSK.
@@ -239,12 +246,10 @@ class PeerService:
                 if previous.fingerprint != fingerprint and (
                     explicit or previous.fingerprint not in (with_psk, without_psk)
                 ):
-                    raise ConflictError(
-                        "Idempotency key was used for a different request"
-                    )
+                    raise IdempotencyKeyMismatchError()
                 record = self.store.get_peer(previous.peer_id)
                 if record is None or record.state == "deleting":
-                    raise ConflictError("The original peer has been revoked")
+                    raise IdempotencyPeerRevokedError()
                 try:
                     snapshot: Snapshot | None = self.snapshot(force=True)
                 except WireGuardError:
@@ -287,14 +292,18 @@ class PeerService:
     def _active_peer(self, peer_id: str) -> PeerRecord:
         peer = self._record(peer_id)
         if peer.state != "active":
-            raise ConflictError("Only active peers can change PSK settings")
+            raise PeerNotActiveError()
         return peer
 
     def prepare_psk(self, peer_id: str) -> PskPreparation:
         with self._mutex, self.store.lock():
             peer = self._active_peer(peer_id)
-            if peer.psk_status is not None:
-                raise ConflictError("A PSK is already configured or prepared")
+            if peer.psk_status == "prepared":
+                raise PskAlreadyPreparedError()
+            if peer.psk_status == "enabled":
+                raise PskAlreadyEnabledError()
+            if peer.psk_pending:
+                raise PskChangePendingError()
             server_key = self.snapshot(force=True).public_key
             psk = self.backend.gen_psk()
             return PskPreparation(

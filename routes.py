@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, R
 from fastapi.responses import JSONResponse
 from fastapi.security import APIKeyHeader
 
-from errors import InputError
+import errors
 from models import (
     ConfigTemplate,
     CreateResult,
@@ -25,6 +25,18 @@ from models import (
 from service import PeerService
 from storage import OperationRecord
 from telemetry import Telemetry
+
+
+def _conflict_response(*conflicts: type[errors.ConflictError]) -> dict[str, object]:
+    examples = {
+        error.code: {"value": {"code": error.code, "detail": error.default_detail}}
+        for error in conflicts
+    }
+    return {
+        "model": ErrorResponse,
+        "description": "Conflict. Use `code` to identify the cause.",
+        "content": {"application/json": {"examples": examples}},
+    }
 
 
 def build_router(service: PeerService, telemetry: Telemetry) -> APIRouter:
@@ -57,7 +69,17 @@ def build_router(service: PeerService, telemetry: Telemetry) -> APIRouter:
         "/peers",
         response_model=CreateResult,
         status_code=201,
-        responses={200: {"model": CreateResult}, 202: {"model": CreateResult}},
+        responses={
+            200: {"model": CreateResult},
+            202: {"model": CreateResult},
+            409: _conflict_response(
+                errors.AddressPoolExhaustedError,
+                errors.AddressAlreadyReservedError,
+                errors.PublicKeyAlreadyExistsError,
+                errors.IdempotencyKeyMismatchError,
+                errors.IdempotencyPeerRevokedError,
+            ),
+        },
         tags=["peers"],
     )
     def create_peer(
@@ -70,7 +92,7 @@ def build_router(service: PeerService, telemetry: Telemetry) -> APIRouter:
         ],
     ) -> CreateResult:
         if request.query_params:
-            raise InputError("Peer creation does not accept query parameters")
+            raise errors.InputError("Peer creation does not accept query parameters")
         result = service.create(body, idempotency_key)
         response.headers["Cache-Control"] = "no-store"
         response.headers["Location"] = f"/v1/peers/{result.peer.id}"
@@ -114,7 +136,17 @@ def build_router(service: PeerService, telemetry: Telemetry) -> APIRouter:
         return ConfigTemplate(config=service.template(str(peer_id)))
 
     @router.post(
-        "/peers/{peer_id}/psk/prepare", response_model=PskPreparation, tags=["peers"]
+        "/peers/{peer_id}/psk/prepare",
+        response_model=PskPreparation,
+        responses={
+            409: _conflict_response(
+                errors.PeerNotActiveError,
+                errors.PskAlreadyPreparedError,
+                errors.PskAlreadyEnabledError,
+                errors.PskChangePendingError,
+            ),
+        },
+        tags=["peers"],
     )
     def prepare_psk(peer_id: UUID, response: Response) -> PskPreparation:
         """Return a one-time client configuration without changing the tunnel."""
@@ -134,7 +166,12 @@ def build_router(service: PeerService, telemetry: Telemetry) -> APIRouter:
     @router.put(
         "/peers/{peer_id}/psk",
         response_model=PeerView,
-        responses={202: {"model": PeerView}},
+        responses={
+            202: {"model": PeerView},
+            409: _conflict_response(
+                errors.PeerNotActiveError, errors.PskPreparationMismatchError
+            ),
+        },
         tags=["peers"],
     )
     def activate_psk(
@@ -146,7 +183,10 @@ def build_router(service: PeerService, telemetry: Telemetry) -> APIRouter:
     @router.delete(
         "/peers/{peer_id}/psk",
         response_model=PeerView,
-        responses={202: {"model": PeerView}},
+        responses={
+            202: {"model": PeerView},
+            409: _conflict_response(errors.PeerNotActiveError),
+        },
         tags=["peers"],
     )
     def disable_psk(peer_id: UUID, response: Response) -> PeerView:

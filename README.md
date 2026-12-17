@@ -671,8 +671,9 @@ allocation. The server installs exactly that client address as `/32`.
 Retry creation with the **same key and same body**. A replay returns `200` if
 complete or `202` if still pending, with the original peer/operation and
 `replayed: true`; `private_key` and `client_config` are null. Reusing the key
-with a different request returns `409`. Replaying after the original peer has
-been revoked or entered deletion also returns `409`.
+with a different request returns `409` (`idempotency_key_mismatch`). Replaying
+after the original peer has been revoked or entered deletion returns `409`
+(`idempotency_peer_revoked`).
 
 If WireGuard is unavailable, the replay still returns the peer and operation
 from SQLite with the same `200` or `202` status rules. In that case,
@@ -753,8 +754,9 @@ The `Cache-Control: no-store` response contains `preparation_id` (a UUID)
 and `client_config` (the one-time configuration).
 Replace `<YOUR_PRIVATE_KEY>` locally in the new file, or copy just its
 `PresharedKey` line into the existing client's `[Peer]` section. Keep the
-updated profile ready to import. A second preparation returns `409`. If the
-response was lost, discard the preparation with `DELETE` below and prepare again.
+updated profile ready to import. A second preparation before activation returns
+`409` (`psk_already_prepared`). If the response was lost, discard the preparation
+with `DELETE` below and prepare again.
 
 **Activate** when the client can switch. New handshakes require the same PSK
 at both ends. Use a management connection independent of the tunnel being changed.
@@ -807,15 +809,36 @@ Inspecting or deleting a missing peer returns `404`.
 
 ### Errors
 
-API errors have a stable JSON shape:
+API errors have a stable JSON shape. For example, `POST /v1/peers` returns
+`409 Conflict` when automatic allocation runs out of addresses:
 
 ```json
-{"code":"conflict","detail":"Idempotency key was used for a different request"}
+{
+  "code": "address_pool_exhausted",
+  "detail": "No available addresses in the VPN pool"
+}
 ```
 
-Codes include `http_error` (`401`/`403` and routing errors), `invalid_input`
-(`422`), `not_found` (`404`), `conflict` (`409`), `wireguard_unavailable`,
-`storage_unavailable`, or `unavailable` (`503`), and `internal_error` (`500`).
+Use `code` for program logic. `detail` is a human-readable message and its
+wording may change. Clients that previously matched `code == "conflict"` can
+handle all conflicts by HTTP status `409` and use these codes for specific actions:
+
+| `409` code | Cause and suggested action |
+| --- | --- |
+| `address_pool_exhausted` | Automatic allocation found no free IP. [Check capacity and release unused addresses](#client-address-pool-is-exhausted). |
+| `address_already_reserved` | The requested IP is reserved. Choose a free IP or omit `address`. |
+| `public_key_already_exists` | A peer already uses this public key. Check the existing peer before creating another. |
+| `idempotency_key_mismatch` | The key was used with a different request. Retry with the original body or use a new key for a new request. |
+| `idempotency_peer_revoked` | The original peer is deleting or revoked. Wait for revocation to finish and use a new key for a replacement. |
+| `peer_not_active` | PSK changes require an active peer. Check the peer's `state`. |
+| `psk_already_prepared` | A preparation exists. Activate it or discard it before preparing another. |
+| `psk_already_enabled` | The peer already has a PSK. Keep the existing configuration or disable it before preparing another. |
+| `psk_change_pending` | A PSK activation or removal is still pending. Poll the peer until `applied` is true before preparing another PSK. |
+| `psk_preparation_mismatch` | The `preparation_id` cannot activate a PSK for this peer. Check the peer and preparation IDs. |
+
+Other codes include `http_error` (`401`/`403` and routing errors), `invalid_input`
+(`422`), `not_found` (`404`), `wireguard_unavailable`, `storage_unavailable`,
+`telemetry_unavailable`, or `unavailable` (`503`), and `internal_error` (`500`).
 Details are safe: validation errors identify fields without echoing submitted
 values, and backend failures do not expose subprocess output or credentials.
 A failure before durable acceptance returns an error; a durable mutation that
@@ -972,12 +995,11 @@ but not operationally ready:
 | No listener; bootstrap error in logs | [Bootstrap does not finish](#bootstrap-does-not-finish) |
 | `state_not_converged`; operations remain pending | [Reconciliation or peer restoration is pending](#reconciliation-or-peer-restoration-is-pending) |
 | `storage_unavailable`; storage initialization error | [Storage failure or corruption](#storage-failure-or-corruption) |
-| Creation returns `409` with pool exhaustion | [Client address pool is exhausted](#client-address-pool-is-exhausted) |
+| Creation returns `409` with `address_pool_exhausted` | [Client address pool is exhausted](#client-address-pool-is-exhausted) |
 
-API errors use `code`/`detail`; readiness uses `status`/`reason`. A `409` can also
-mean a duplicate public key, reserved requested address, or idempotency conflict;
-use its detail and request context to distinguish it from exhaustion. A public
-probe succeeding does not verify your token; follow
+API errors use `code`/`detail`; readiness uses `status`/`reason`. For other
+`409` responses, look up the [error code](#errors). A public probe succeeding
+does not verify your token; follow
 [token rotation](#rotating-the-api-token) for authentication failures.
 
 ### WireGuard unavailable or clients cannot connect
@@ -1154,9 +1176,8 @@ are exercised by the [lifecycle container checks](#container-checks).
 
 ### Client address pool is exhausted
 
-Automatic allocation returns `409` with `code: "conflict"` and detail
-`"The client address pool is exhausted"` when no usable address remains. Readiness
-can still be `200`; a full pool is not a backend failure.
+Automatic allocation returns `409` with `code: "address_pool_exhausted"` when
+no usable address remains. Readiness can still be `200` with a full pool.
 
 ```bash
 curl --fail-with-body "$API_URL/v1/server" -H "X-API-Token: $API_TOKEN"
@@ -1183,10 +1204,10 @@ before expecting the address to be released. Confirm `available` has increased
 before retrying creation with its original key/body. Existing deleted peers'
 request keys stay revoked and cannot be recycled for a new peer.
 
-A requested address already reserved also returns `409`; select a usable free
-address or omit `address` for automatic allocation. Changing the pool prefix on
-an existing volume is not an exhaustion workaround: interface and database
-identity guards require coordinated migration. For additional capacity, provision
+If you explicitly request a reserved IP, the API returns `409`
+(`address_already_reserved`). Select a free IP or omit `address` for automatic
+allocation. Changing the pool prefix on an existing volume requires a coordinated
+migration of the interface and database. For additional capacity, provision
 a separate exclusive node with its own persistent directory and non-overlapping
 pool, or plan an explicit allocation/client-configuration migration.
 

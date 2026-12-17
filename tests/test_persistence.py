@@ -187,17 +187,36 @@ def test_latest_operation_follows_commit_order_after_clock_adjustment(
     assert store.latest_operation(peer.id) == delete
 
 
-@pytest.mark.parametrize("duplicate", ["key", "address", "request"])
-def test_unique_reservations_are_atomic(tmp_path, duplicate):
+@pytest.mark.parametrize(
+    ("duplicate", "code"),
+    [
+        ("key", "public_key_already_exists"),
+        ("address", "address_already_reserved"),
+        ("request", "idempotency_key_mismatch"),
+    ],
+)
+def test_unique_reservations_are_atomic(tmp_path, duplicate, code):
     store = store_at(tmp_path)
     store.initialize()
     peer, operation = store.create_peer(key(), "10.0.0.2", "request", "fp")
-    with pytest.raises(ConflictError):
+    with pytest.raises(ConflictError) as exc:
         store.create_peer(
             key() if duplicate == "key" else key(2),
             "10.0.0.2" if duplicate == "address" else "10.0.0.3",
             "request" if duplicate == "request" else "other",
         )
+    assert exc.value.code == code
+    assert store.list_peers() == [peer]
+    assert store.pending_operations() == [operation]
+
+
+def test_duplicate_psk_is_a_storage_failure_and_rolls_back_creation(tmp_path):
+    store = store_at(tmp_path)
+    store.initialize()
+    peer, operation = store.create_peer(key(), "10.0.0.2", psk=key(3))
+    with pytest.raises(StorageError) as exc:
+        store.create_peer(key(2), "10.0.0.3", psk=key(3))
+    assert str(exc.value) == "Peer storage unavailable"
     assert store.list_peers() == [peer]
     assert store.pending_operations() == [operation]
 
