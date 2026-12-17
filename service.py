@@ -4,6 +4,7 @@ import hashlib
 import logging
 import threading
 import time
+from collections.abc import Sequence
 from dataclasses import replace
 from ipaddress import IPv4Address
 from uuid import UUID
@@ -170,6 +171,25 @@ class PeerService:
         finally:
             self._snapshot = None
 
+    def _apply_changes(
+        self, changes: Sequence[str], desired: dict[str, PeerRecord]
+    ) -> dict[str, str]:
+        """Keep authenticated PSKs local to this batch of kernel writes."""
+        try:
+            psks = self.store.peer_psks(
+                desired[key] for key in changes if key in desired
+            )
+        except StorageError:
+            # Missing keys fail closed in peer_psk; revocations can still proceed.
+            psks = {}
+        failures: dict[str, str] = {}
+        for key in changes:
+            try:
+                self._write_peer(key, desired.get(key), psks)
+            except ControlPlaneError as exc:
+                failures[key] = exc.code
+        return failures
+
     def reconcile(self) -> Snapshot:
         with self._mutex, self.store.lock():
             # Observe before applying anything: an unknown inventory is never empty.
@@ -189,28 +209,11 @@ class PeerService:
             changes.extend(
                 key for key, peer in desired.items() if not snapshot.matches(peer)
             )
-            failures: dict[str, str] = {}
-            storage_error: StorageError | None = None
-            try:
-                psks = self.store.peer_psks(
-                    desired[key] for key in changes if key in desired
-                )
-            except StorageError as exc:
-                # Revocations and peers without PSKs can still make progress.
-                storage_error = exc
-                psks = {}
-            for key in changes:
-                try:
-                    self._write_peer(key, desired.get(key), psks)
-                except ControlPlaneError as exc:
-                    failures[key] = exc.code
-                    if isinstance(exc, StorageError):
-                        storage_error = exc
-            del psks
-
             # A command can fail after taking effect, or succeed without applying.
             # Verify every pending operation against the same final inventory.
+            failures = {}
             if changes:
+                failures = self._apply_changes(changes, desired)
                 try:
                     snapshot = self.snapshot(force=True)
                 except ControlPlaneError as exc:
@@ -227,15 +230,16 @@ class PeerService:
                     completed.append(operation)
                 else:
                     errors[operation.id] = failures.get(key, WireGuardError.code)
+            storage_error = StorageError.code in failures.values()
             for record in desired.values():
                 if record.psk_pending and snapshot.matches(record):
                     try:
                         self.store.confirm_psk(record)
-                    except StorageError as exc:
-                        storage_error = exc
+                    except StorageError:
+                        storage_error = True
             self.store.finish_reconciliation(completed, errors)
-            if storage_error is not None:
-                raise storage_error
+            if storage_error:
+                raise StorageError("Cannot reconcile stored PSK")
             if changes and (
                 snapshot.peers.keys() != desired.keys()
                 or any(not snapshot.matches(record) for record in desired.values())

@@ -250,7 +250,9 @@ Before upgrading a node whose `bootstrap.json` lacks `server_public_key`,
 compare the current server public key with the `[Peer]` public key in a trusted
 client profile. Bootstrap derives the initial value from the existing private
 key. Later starts check that binding even on a newly created interface.
-If the key is missing or differs, restore the matching backup before starting.
+If the key is missing, differs from the recorded identity, or an existing
+SQLite node has lost `bootstrap.json`, restore the matching backup before
+starting.
 
 SQLite stores authenticated ciphertext bound to each peer's ID and public key.
 The `0600` master key is separate from SQLite, the server key and `API_TOKEN`.
@@ -1425,7 +1427,9 @@ modes and ownership),
 read-only/corrupt/incompatible-schema rejection and recovery, and rollback plus
 re-upgrade from the pre-upgrade checkpoint. It verifies a fresh handshake with
 the old client during PSK preparation and with its updated profile after
-activation. It also revokes the migrated peer and verifies that a missing or
+activation. It verifies that losing or substituting the server key blocks
+interface creation and that restoring the original key recovers the node.
+It also revokes the migrated peer and verifies that a missing or
 truncated database blocks startup without reapplying that peer.
 Peer UUIDs, allocations, completed deletion operations and credential-free
 idempotency replays survive candidate restoration. Deleted peers remain

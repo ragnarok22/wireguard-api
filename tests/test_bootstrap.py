@@ -285,8 +285,16 @@ def test_manifest_publication_never_overwrites_concurrent_changes(
     assert not host.exists
 
 
-@pytest.mark.parametrize("filename", ["bootstrap.json", "server_private.key"])
-def test_restart_rechecks_identity_after_public_key_derivation(setup, filename):
+@pytest.mark.parametrize(
+    "filename,replacement",
+    [
+        ("bootstrap.json", json.dumps({**BINDING, "server_public_key": OTHER})),
+        ("server_private.key", OTHER),
+    ],
+)
+def test_restart_rechecks_identity_after_public_key_derivation(
+    setup, filename, replacement
+):
     settings, host = setup
     manifest = settings.data_dir / "bootstrap.json"
     manifest.write_text(json.dumps({**BINDING, "server_public_key": PUBLIC}))
@@ -294,7 +302,7 @@ def test_restart_rechecks_identity_after_public_key_derivation(setup, filename):
 
     def change_identity(command):
         if command == ["wg", "pubkey"]:
-            (settings.data_dir / filename).unlink()
+            (settings.data_dir / filename).write_text(replacement)
         return False
 
     host.fail = change_identity
