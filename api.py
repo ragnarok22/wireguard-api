@@ -80,6 +80,8 @@ def create_app(
             stop.set()
             await task
             await asyncio.gather(*sampling_tasks)
+            # Best effort: capture traffic since the last tick on a clean stop.
+            await run_in_threadpool(sampler.sample_vpn)
 
     app = FastAPI(title="WireGuard API", version=VERSION, lifespan=lifespan)
     app.state.service = node

@@ -8,6 +8,7 @@ deliberately has no peer foreign key: successful deletion retains that history.
 import ipaddress
 import os
 import sqlite3
+import stat
 import time
 from collections.abc import Generator
 from contextlib import AbstractContextManager, contextmanager
@@ -24,7 +25,7 @@ from errors import (
     PublicKeyAlreadyExistsError,
     StorageError,
 )
-from keys import validate_key
+from keys import publish_private, validate_key
 from legacy import read_legacy
 from networking import client_address, is_interface_name
 from psk import load_cipher, psk_digest, seal, unseal
@@ -46,6 +47,19 @@ class PeerRecord:
         return self.psk_status in ("enabling", "disabling")
 
 
+@dataclass(frozen=True, slots=True)
+class PeerUsage:
+    """Committed totals and the kernel counters already included in them."""
+
+    peer_id: str
+    rx_bytes_total: int = 0
+    tx_bytes_total: int = 0
+    last_rx_bytes: int | None = None
+    last_tx_bytes: int | None = None
+    last_handshake_at: int | None = None
+    last_seen_at: float | None = None
+
+
 @dataclass(frozen=True)
 class OperationRecord:
     """Only applied intents complete; deletion cancels a superseded pending create."""
@@ -61,6 +75,8 @@ class OperationRecord:
     request_key: str | None = None
     fingerprint: str | None = None
 
+
+_MISSING_DATABASE = "Peer database missing or empty; restore a complete backup"
 
 _SCHEMA = (
     """CREATE TABLE metadata (
@@ -97,6 +113,16 @@ _PSK_SCHEMA = """CREATE TABLE peer_psks (
 _PSK_TRANSITION_INDEX = """CREATE INDEX IF NOT EXISTS psk_in_transition
     ON peer_psks(status, peer_id) WHERE status IN ('enabling','disabling')"""
 
+# WireGuard counters are unsigned 64-bit and lifetime totals can be larger.
+# Store exact decimal strings; SQLite INTEGER is signed and REAL loses precision.
+_USAGE_SCHEMA = """CREATE TABLE peer_usage (
+    peer_id TEXT PRIMARY KEY REFERENCES peers(id) ON DELETE CASCADE,
+    rx_bytes_total TEXT NOT NULL, tx_bytes_total TEXT NOT NULL,
+    last_rx_bytes TEXT, last_tx_bytes TEXT,
+    last_handshake_at INTEGER, last_seen_at REAL, sampled_at REAL NOT NULL,
+    CHECK ((last_rx_bytes IS NULL) = (last_tx_bytes IS NULL))
+)"""
+
 # Ordinary reads (including telemetry) only need the desired key's digest.
 _PEER_QUERY = """SELECT p.*, k.status AS psk_status,
     CASE WHEN k.status IN ('enabling','enabled') THEN k.digest END AS psk_digest
@@ -116,6 +142,7 @@ class Store:
         lock_timeout: float = 5.0,
     ) -> None:
         self.path = path.absolute()
+        self._marker_path = Path(str(self.path) + ".initialized")
         self._master_path = self.path.with_name("psk_master.key")
         if not is_interface_name(interface):
             raise StorageError("Invalid storage interface name")
@@ -132,22 +159,39 @@ class Store:
     def lock(self) -> AbstractContextManager[None]:
         return self._lock.acquire()
 
-    def _secure_database(self) -> None:
-        """Create without truncation; restrict permissions before SQLite writes."""
+    def _has_marker(self) -> bool:
+        """Only the presence of a regular file matters; never follow symlinks."""
         try:
-            fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+            mode = self._marker_path.lstat().st_mode
+        except FileNotFoundError:
+            return False
+        except OSError:
+            raise StorageError(
+                "Cannot read peer database initialization marker"
+            ) from None
+        if not stat.S_ISREG(mode):
+            raise StorageError("Invalid peer database initialization marker")
+        return True
+
+    def _secure_database(self, *, create: bool) -> None:
+        """Restrict permissions before SQLite writes; never replace a lost store."""
+        flags = os.O_RDWR | os.O_NOFOLLOW
+        if create:
+            flags |= os.O_CREAT
+        try:
+            fd = os.open(self.path, flags, 0o600)
             with os.fdopen(fd, "r+b") as database_file:
+                if not create and os.fstat(database_file.fileno()).st_size == 0:
+                    raise StorageError(_MISSING_DATABASE)
                 os.fchmod(database_file.fileno(), 0o600)
         except OSError as exc:
+            if not create and isinstance(exc, FileNotFoundError):
+                raise StorageError(_MISSING_DATABASE) from None
             raise StorageError("Cannot restrict peer storage permissions") from exc
 
     @contextmanager
-    def _connection(
-        self, *, write: bool = False, initialize: bool = False
-    ) -> Generator[sqlite3.Connection]:
+    def _connection(self, *, write: bool = False) -> Generator[sqlite3.Connection]:
         try:
-            if initialize:
-                self._secure_database()
             connection = sqlite3.connect(
                 self.path.as_uri() + "?mode=rw",
                 uri=True,
@@ -171,7 +215,24 @@ class Store:
             raise StorageError("Peer storage unavailable") from exc
 
     def initialize(self) -> None:
-        with self.lock(), self._connection(write=True, initialize=True) as connection:
+        with self.lock():
+            initialized = self._has_marker()
+            self._secure_database(create=not initialized)
+            self._initialize_schema(initialized=initialized)
+            # Publish only after commit, including upgrades from unmarked stores.
+            if not initialized:
+                try:
+                    publish_private(self._marker_path, "initialized\n")
+                except OSError:
+                    raise StorageError(
+                        "Cannot publish peer database initialization marker"
+                    ) from None
+                # Exclusive publication may have found an existing entry.
+                if not self._has_marker():
+                    raise StorageError("Peer database initialization marker missing")
+
+    def _initialize_schema(self, *, initialized: bool) -> None:
+        with self._connection(write=True) as connection:
             tables = {
                 row[0]
                 for row in connection.execute(
@@ -182,23 +243,29 @@ class Store:
                 )
             }
             if not tables:
+                if initialized:
+                    raise StorageError(_MISSING_DATABASE)
                 for statement in _SCHEMA:
                     connection.execute(statement)
                 connection.execute(
                     "INSERT INTO metadata VALUES (1, 1, ?, ?, 0)",
                     (self.interface, self.server_address),
                 )
-            base = {"metadata", "peers", "operations"}
-            if tables and tables not in (base, base | {"peer_psks"}):
+            v1 = {"metadata", "peers", "operations"}
+            v2 = v1 | {"peer_psks"}
+            v3 = v2 | {"peer_usage"}
+            if tables and tables not in (v1, v2, v3):
                 raise StorageError("Unrecognized peer storage schema")
-            version = 2 if "peer_psks" in tables else 1
+            version = 3 if tables == v3 else 2 if tables == v2 else 1
             self._check_identity(connection, version)
             # Check structural corruption before trusting the migration marker.
             self._quick_check(connection)
             if version == 1:
                 # Absence of a row means no PSK, including all pre-upgrade peers.
                 connection.execute(_PSK_SCHEMA)
-                connection.execute("UPDATE metadata SET version = 2")
+            if version < 3:
+                connection.execute(_USAGE_SCHEMA)
+                connection.execute("UPDATE metadata SET version = 3")
             for table, expected in (
                 ("peers", ["id", "public_key", "address", "state", "created_at"]),
                 ("operations", [f.name for f in fields(OperationRecord)]),
@@ -206,6 +273,7 @@ class Store:
                     "peer_psks",
                     ["peer_id", "preparation_id", "status", "digest", "sealed"],
                 ),
+                ("peer_usage", [f.name for f in fields(PeerUsage)] + ["sampled_at"]),
             ):
                 columns = [
                     row[1] for row in connection.execute(f"PRAGMA table_info({table})")
@@ -230,11 +298,15 @@ class Store:
                     )
                 ):
                     raise StorageError("Untracked inventory cannot be migrated safely")
+                if initialized:
+                    raise StorageError(
+                        "Peer database migration flag reset; restore a complete backup"
+                    )
                 for public_key, address in read_legacy(self.legacy_path, self._server):
                     self._insert_peer(connection, public_key, address, None, None)
                 connection.execute("UPDATE metadata SET migrated = 1")
 
-    def _check_identity(self, connection: sqlite3.Connection, version: int = 2) -> None:
+    def _check_identity(self, connection: sqlite3.Connection, version: int = 3) -> None:
         rows = connection.execute(
             "SELECT version, interface, server_address FROM metadata"
         ).fetchall()
@@ -327,6 +399,55 @@ class Store:
         with self._connection() as connection:
             row = connection.execute(_PEER_QUERY + " WHERE p.id = ?", (id,)).fetchone()
             return None if row is None else PeerRecord(**dict(row))
+
+    def usage_by_peer(self) -> dict[str, PeerUsage]:
+        with self._connection() as connection:
+            return {
+                row["peer_id"]: PeerUsage(
+                    row["peer_id"],
+                    int(row["rx_bytes_total"]),
+                    int(row["tx_bytes_total"]),
+                    None if row["last_rx_bytes"] is None else int(row["last_rx_bytes"]),
+                    None if row["last_tx_bytes"] is None else int(row["last_tx_bytes"]),
+                    row["last_handshake_at"],
+                    row["last_seen_at"],
+                )
+                for row in connection.execute("SELECT * FROM peer_usage")
+            }
+
+    def save_usage(self, changes: list[PeerUsage], sampled_at: float) -> None:
+        """Checkpoint changed totals and baselines together under the service lock."""
+        if not changes:
+            return
+        with self._connection(write=True) as connection:
+            connection.executemany(
+                "INSERT OR REPLACE INTO peer_usage VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    (
+                        row.peer_id,
+                        str(row.rx_bytes_total),
+                        str(row.tx_bytes_total),
+                        None if row.last_rx_bytes is None else str(row.last_rx_bytes),
+                        None if row.last_tx_bytes is None else str(row.last_tx_bytes),
+                        row.last_handshake_at,
+                        row.last_seen_at,
+                        sampled_at,
+                    )
+                    for row in changes
+                ),
+            )
+
+    def mark_absent(self, peer_ids: list[str]) -> None:
+        """Forget old counters before reinstalling peers absent from a fresh dump."""
+        if not peer_ids:
+            return
+        now = time.time()
+        with self._connection(write=True) as connection:
+            connection.executemany(
+                """UPDATE peer_usage SET last_rx_bytes = NULL, last_tx_bytes = NULL,
+                   sampled_at = ? WHERE peer_id = ? AND last_rx_bytes IS NOT NULL""",
+                ((now, peer_id) for peer_id in peer_ids),
+            )
 
     def get_operation(self, id: str) -> OperationRecord | None:
         with self._connection() as connection:

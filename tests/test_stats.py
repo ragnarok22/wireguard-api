@@ -146,7 +146,7 @@ def test_empty_summary_has_no_last_handshake(http_node) -> None:
     assert result.uptime_seconds == 0 and result.sample.age_seconds == 0
 
 
-def test_service_sample_is_fresh_consistent_and_read_only(
+def test_service_sample_observes_unmanaged_peers_without_persisting_usage(
     http_node, http_kernel
 ) -> None:
     before = http_node.snapshot()
@@ -155,5 +155,6 @@ def test_service_sample_is_fresh_consistent_and_read_only(
     result = http_node.stats_sample()
     assert public_key(10) in result.snapshot.peers
     assert result.records == () and result.pending_operations == 0
+    assert result.usage == http_node.store.usage_by_peer() == {}
     assert http_kernel.events == []
     assert result.sampled_at > 0 and result.monotonic_at > 0

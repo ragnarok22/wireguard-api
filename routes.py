@@ -15,6 +15,7 @@ from models import (
     ErrorResponse,
     PeerCreate,
     PeerPage,
+    PeerUsageStats,
     PeerView,
     PskActivation,
     PskPreparation,
@@ -106,6 +107,18 @@ def build_router(service: PeerService, telemetry: Telemetry) -> APIRouter:
     @router.get("/peers/{peer_id}", response_model=PeerView, tags=["peers"])
     def get_peer(peer_id: UUID) -> PeerView:
         return service.get(str(peer_id))
+
+    @router.get(
+        "/peers/{peer_id}/stats", response_model=PeerUsageStats, tags=["statistics"]
+    )
+    def peer_stats(
+        peer_id: UUID,
+        response: Response,
+        activity_window_seconds: Annotated[int, Query(ge=1, le=3600)] = 180,
+    ) -> PeerUsageStats:
+        """Return totals and sampled rates. A handshake or RX marks activity."""
+        response.headers["Cache-Control"] = "no-store"
+        return telemetry.peer_stats(str(peer_id), activity_window_seconds)
 
     @router.delete(
         "/peers/{peer_id}",

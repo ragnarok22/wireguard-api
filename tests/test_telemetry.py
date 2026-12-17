@@ -150,13 +150,16 @@ def test_vpn_reads_reuse_totals_but_refresh_window_and_age(
 def test_endpoints_read_samples_without_running_collectors(
     telemetry, monkeypatch
 ) -> None:
-    with TestClient(
-        create_app(service=telemetry.service, telemetry=telemetry)
-    ) as client:
+    with (
+        TestClient(
+            create_app(service=telemetry.service, telemetry=telemetry)
+        ) as client,
+        monkeypatch.context() as patch,
+    ):
         stats = Mock(side_effect=AssertionError("HTTP must not sample VPN"))
         system = Mock(side_effect=AssertionError("HTTP must not sample resources"))
-        monkeypatch.setattr(telemetry.service, "stats_sample", stats)
-        monkeypatch.setattr(telemetry.system_collector, "sample", system)
+        patch.setattr(telemetry.service, "stats_sample", stats)
+        patch.setattr(telemetry.system_collector, "sample", system)
         for path in ("/v1/stats", "/v1/system"):
             response = client.get(path, headers=AUTH)
             assert response.status_code == 200

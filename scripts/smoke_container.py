@@ -350,6 +350,9 @@ def smoke_test(image: str) -> None:
             command("exec", name, "stat", "-c", "%a", "/config/psk_master.key") == "600"
         )
         path = f"/v1/peers/{peer['id']}"
+        usage_path = f"{path}/stats"
+        assert request(usage_path, auth=None)[0] == 401
+        assert request(usage_path, auth="invalid")[0] == 403
         assert json.loads(request(path)[1])["public_key"] == public_key
         template = json.loads(request(f"{path}/config-template")[1])["config"]
         assert "[Interface]" in template and "[Peer]" in template
@@ -551,11 +554,18 @@ def smoke_test(image: str) -> None:
                 return False
             info = json.loads(content)
             rates = info["traffic"]
+            status, content = request(usage_path)
+            usage = json.loads(content)
             return (
                 info["handshakes"]["recent"] >= 1
                 and rates["rx_bytes_per_second"] is not None
                 and rates["rx_bytes_per_second"] > 0
                 and rates["tx_bytes_per_second"] > 0
+                and status == 200
+                and usage["recently_active"]
+                and usage["last_seen_at"] >= usage["last_handshake_at"] > 0
+                and (usage["rx_bytes_per_second"] or 0) > 0
+                and (usage["tx_bytes_per_second"] or 0) > 0
             )
 
         wait_for(traffic_rates_ready, "measured tunnel traffic rates", 15)
@@ -570,6 +580,9 @@ def smoke_test(image: str) -> None:
         wait_for(lambda: slash_key not in peer_keys(), "peer removal")
         # Repair inherited permissive permissions without changing identity.
         command("exec", name, "chmod", "0644", "/config/server_private.key")
+        usage_before = json.loads(request(usage_path)[1])
+        totals = ("rx_bytes_total", "tx_bytes_total")
+        assert all(usage_before[field] > 0 for field in totals)
         # Recreate, rather than merely restarting: namespace disappears, volume stays.
         command("rm", "--force", name)
         start_server()
@@ -585,6 +598,9 @@ def smoke_test(image: str) -> None:
         assert slash_key not in peer_keys()
         assert request(external_path)[0] == 404
         assert json.loads(request(path)[1])["public_key"] == public_key
+        restored_usage = json.loads(request(usage_path)[1])
+        for field in (*totals, "last_handshake_at", "last_seen_at"):
+            assert restored_usage[field] >= usage_before[field], f"Lost {field}"
 
         # Resolve the recreated server's endpoint and reuse the original API config.
         command("exec", client, "wg-quick", "down", "/tmp/wgc.conf")
@@ -592,6 +608,15 @@ def smoke_test(image: str) -> None:
         command("exec", name, "iptables", "-P", "FORWARD", "DROP")
         wait_for(nat_traffic, "restored peer tunnel HTTP/NAT", 30)
         wait_for(dns_traffic, "restored peer DNS", 30)
+
+        def usage_increased() -> bool:
+            status, content = request(usage_path)
+            usage = json.loads(content)
+            return status == 200 and all(
+                usage[field] > restored_usage[field] for field in totals
+            )
+
+        wait_for(usage_increased, "continued accounting after recreation", 15)
         before = traffic_state()
         wait_for(
             lambda: (
@@ -607,6 +632,7 @@ def smoke_test(image: str) -> None:
             lambda: public_key not in peer_keys() and request(path)[0] == 404,
             "active peer revocation",
         )
+        assert request(usage_path)[0] == 404
         wait_for(
             lambda: traffic_state()["consecutive_failures"] >= 3,
             "revoked client's continuous HTTP traffic to fail",
@@ -624,7 +650,7 @@ def smoke_test(image: str) -> None:
         assert "dev wgc" in command("exec", client, "ip", "route", "get", target_ip)
         assert http_source(name, target_ip) == server_ip, "HTTP target must remain live"
         print(
-            "API, limited-container resources, VPN rates, recreation, "
+            "API, limited-container resources, VPN rates, persistent peer usage, "
             "PSK migration, PSK client config, MTU, TCP MSS, handshake, DNS, "
             "tunnel NAT and active revocation passed: "
             f"{image}"

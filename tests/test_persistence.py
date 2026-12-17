@@ -62,6 +62,7 @@ def test_database_is_private_before_sqlite_creates_schema(tmp_path, monkeypatch)
     finally:
         os.umask(old_umask)
     assert observed == [0o600]
+    assert (tmp_path / "peers.sqlite3.initialized").stat().st_mode & 0o777 == 0o600
 
 
 @pytest.mark.parametrize("interface", ["", "-wg0", "a" * 16, "wg/0", "wg 0", "wg0\n"])
@@ -302,6 +303,69 @@ def test_missing_or_empty_legacy_is_permanently_marked(tmp_path, initial):
     legacy.write_text(json.dumps({key(): {"allowed_ips": ["10.0.0.2/32"]}}))
     store.initialize()
     assert store.list_peers() == []
+
+
+def test_initialized_store_rejects_sqlite_file_without_tables(tmp_path):
+    store = store_at(tmp_path)
+    store.initialize()
+    store.path.unlink()
+    with closing(sqlite3.connect(store.path)) as connection:
+        connection.execute("VACUUM")
+    empty = store.path.read_bytes()
+    assert empty.startswith(b"SQLite format 3")
+    with pytest.raises(StorageError, match="restore"):
+        store_at(tmp_path).initialize()
+    assert store.path.read_bytes() == empty
+
+
+def test_external_marker_blocks_reset_migration_even_without_inventory(tmp_path):
+    store = store_at(tmp_path)
+    store.initialize()
+    with closing(sqlite3.connect(store.path)) as connection, connection:
+        connection.execute("UPDATE metadata SET migrated = 0")
+    legacy = tmp_path / "peers.json"
+    legacy.write_text(json.dumps({key(): {"allowed_ips": ["10.0.0.2/32"]}}))
+    with pytest.raises(StorageError, match="restore"):
+        store_at(tmp_path, legacy_path=legacy).initialize()
+    assert store.list_peers() == []
+
+
+@pytest.mark.parametrize("failure", ["denied", "symlink"])
+def test_unverifiable_marker_blocks_initialization(tmp_path, monkeypatch, failure):
+    store = store_at(tmp_path)
+    marker = tmp_path / "peers.sqlite3.initialized"
+    if failure == "denied":
+        monkeypatch.setattr(Path, "lstat", Mock(side_effect=PermissionError("secret")))
+    else:
+        marker.symlink_to(tmp_path / "missing")
+    with pytest.raises(StorageError, match="initialization marker") as exc:
+        store.initialize()
+    assert "secret" not in str(exc.value)
+    assert not store.path.exists()
+
+
+@pytest.mark.parametrize("failure", [PermissionError, FileExistsError])
+def test_failed_marker_publication_retries_from_committed_sqlite(
+    tmp_path, monkeypatch, failure
+):
+    legacy = tmp_path / "peers.json"
+    legacy.write_text(json.dumps({key(): {"allowed_ips": ["10.0.0.2/32"]}}))
+    store = store_at(tmp_path, legacy_path=legacy)
+    marker = tmp_path / "peers.sqlite3.initialized"
+    with monkeypatch.context() as patch:
+        # A competing file can disappear before the winning link is verified.
+        patch.setattr(os, "link", Mock(side_effect=failure("private path")))
+        with pytest.raises(StorageError, match="initialization marker") as exc:
+            store.initialize()
+        assert "private path" not in str(exc.value)
+    assert not marker.exists()
+    (imported,) = store.list_peers()
+    # The next startup also covers existing databases predating the external marker.
+    legacy.write_text("stale and invalid")
+    reopened = store_at(tmp_path, legacy_path=legacy)
+    reopened.initialize()
+    assert marker.is_file()
+    assert reopened.list_peers() == [imported]
 
 
 @pytest.mark.parametrize(
@@ -726,7 +790,7 @@ def test_failed_delete_request_keeps_original_create_intent(tmp_path, monkeypatc
     assert store.pending_operations() == [delete]
 
 
-@pytest.mark.parametrize("table", ["peers", "operations"])
+@pytest.mark.parametrize("table", ["peers", "operations", "peer_usage"])
 def test_unsupported_table_structure_rejected_before_use(tmp_path, table):
     store = store_at(tmp_path)
     store.initialize()
@@ -736,8 +800,9 @@ def test_unsupported_table_structure_rejected_before_use(tmp_path, table):
         store.initialize()
 
 
+@pytest.mark.parametrize("failure", ["insert", "commit"])
 def test_migration_sql_failure_rolls_back_every_import_and_marker(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, failure
 ):
     legacy = tmp_path / "peers.json"
     original = json.dumps(
@@ -752,9 +817,18 @@ def test_migration_sql_failure_rolls_back_every_import_and_marker(
 
     class FailedImport(sqlite3.Connection):
         def execute(self, sql, *args):
-            if sql.startswith("INSERT INTO operations") and args[0][4] == key(2):
+            if (
+                failure == "insert"
+                and sql.startswith("INSERT INTO operations")
+                and args[0][4] == key(2)
+            ):
                 raise sqlite3.OperationalError("disk full")
             return super().execute(sql, *args)
+
+        def commit(self):
+            if failure == "commit":
+                raise sqlite3.OperationalError("disk full")
+            super().commit()
 
     def failed(*args, **kwargs):
         return real_connect(*args, **kwargs, factory=FailedImport)
@@ -764,6 +838,7 @@ def test_migration_sql_failure_rolls_back_every_import_and_marker(
         with pytest.raises(StorageError):
             store.initialize()
     assert legacy.read_bytes() == original
+    assert not (tmp_path / "peers.sqlite3.initialized").exists()
     store.initialize()
     assert {peer.public_key for peer in store.list_peers()} == {key(), key(2)}
     assert len(store.pending_operations()) == 2

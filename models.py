@@ -134,6 +134,18 @@ class TrafficSummary(BaseModel):
     tx_bytes_per_second: float | None
 
 
+class PeerUsageStats(BaseModel):
+    """Sampled traffic from the server's perspective, accumulated for one UUID."""
+
+    last_handshake_at: int | None
+    last_seen_at: float | None
+    rx_bytes_total: int
+    tx_bytes_total: int
+    rx_bytes_per_second: float | None
+    tx_bytes_per_second: float | None
+    recently_active: bool
+
+
 class PoolSummary(BaseModel):
     network: str
     capacity: int

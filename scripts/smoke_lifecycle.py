@@ -288,6 +288,11 @@ class LifecycleSmoke(DockerSmoke):
             peer["public_key"]: (peer["id"], peer["address"]) for peer in self.peers()
         }
         assert actual == expected, "Peer identities or allocations changed"
+        status, content = self.request(self.usage_path)
+        assert status == 200
+        usage = json.loads(content)
+        for field in ("rx_bytes_total", "tx_bytes_total", "last_handshake_at"):
+            assert usage[field] >= self.usage_before_crash[field], f"Lost {field}"
         kernel = set(
             self.command("exec", self.server, "wg", "show", "wg0", "peers").splitlines()
         )
@@ -297,6 +302,7 @@ class LifecycleSmoke(DockerSmoke):
             "psk_master.key",
             "bootstrap.json",
             "peers.sqlite3",
+            "peers.sqlite3.initialized",
         ):
             mode = self.command(
                 "exec", self.server, "stat", "-c", "%a", f"/config/{filename}"
@@ -439,6 +445,17 @@ class LifecycleSmoke(DockerSmoke):
         )
         expected = {self.active_key: (migrated[0]["id"], migrated[0]["address"])}
         self.configure_client(reconnect=True)
+        self.usage_path = f"/v1/peers/{migrated[0]['id']}/stats"
+
+        def usage_recorded() -> bool:
+            status, content = self.request(self.usage_path)
+            self.usage_before_crash = json.loads(content)
+            return status == 200 and all(
+                self.usage_before_crash[field]
+                for field in ("rx_bytes_total", "tx_bytes_total", "last_handshake_at")
+            )
+
+        self.wait_for(usage_recorded, "durable traffic for the migrated peer")
         print(
             "v0.4.2 → candidate: identity, migrated peer, DNS and tunnel traffic passed"
         )
@@ -589,6 +606,7 @@ class LifecycleSmoke(DockerSmoke):
         self.configure_client(reconnect=True)
         self.stop()
         # Re-upgrading that checkpoint is also a supported recovery operation.
+        legacy_input = self.snapshot(self.restored)["peers.json"]
         self.start(self.candidate, self.restored)
         remigrated = self.peers()
         assert len(remigrated) == 1 and remigrated[0]["public_key"] == self.active_key
@@ -624,6 +642,26 @@ class LifecycleSmoke(DockerSmoke):
         )
         self.configure_client()
         print("Original client reconnected with a PSK and its retained private key")
+
+        self.stage = "incomplete restore after revoking a migrated peer"
+        assert self.request(f"/v1/peers/{peer['id']}", "DELETE")[0] == 204
+        status, _ = self.request(
+            "/v1/peers", "POST", {"key_mode": "generated"}, "replacement"
+        )
+        assert status == 201
+        self.stop()
+        assert self.snapshot(self.restored)["peers.json"] == legacy_input
+        for command in (("truncate", "-s", "0"), ("rm",)):
+            self.helper(self.restored, *command, "/source/peers.sqlite3")
+            damaged = self.snapshot(self.restored)
+            self.start(self.candidate, self.restored, ready=False)
+            self.expect_blocked(
+                "Peer database missing or empty; restore a complete backup"
+            )
+            assert not self.command("exec", self.server, "wg", "show", "wg0", "peers")
+            self.stop()
+            assert self.snapshot(self.restored) == damaged, "Inventory was recreated"
+        print("Missing and truncated databases blocked before legacy peer reactivation")
 
     def cleanup(self) -> None:
         cleanup_docker(

@@ -4,6 +4,23 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- `GET /v1/peers/{peer_id}/stats` reports persistent traffic totals, rates,
+  last handshake and activity for each peer. Confirmed revocation deletes its
+  totals. Abrupt interface loss can discard unsampled traffic; see the
+  [accuracy limits](README.md#persistent-per-peer-statistics) before billing.
+
+### Fixed
+- Prevented an incomplete restore from reactivating revoked peers through
+  `peers.json`. Once `peers.sqlite3.initialized` exists, a missing or empty
+  database blocks startup. Restore the complete data directory from a verified
+  backup, including the marker.
+
+### Upgrade and recovery
+- Startup migrates SQLite v1 and v2 to v3 for usage checkpoints. Stop the
+  service and back up the full data directory first. Rollback requires the
+  previous image and pre-upgrade backup.
+
 ## [0.10.0] - 2026-12-16
 
 ### Added

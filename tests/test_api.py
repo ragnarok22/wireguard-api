@@ -2,6 +2,7 @@
 
 import asyncio
 import importlib
+import json
 import threading
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -13,6 +14,7 @@ import pytest
 from conftest import FakeWireGuard, assert_error, public_key
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
 
 import api
 from errors import StorageError, WireGuardError
@@ -537,6 +539,7 @@ def test_openapi_exact_response_models_and_error_schema(app: FastAPI) -> None:
             "202": "CreateResult",
         },
         ("/v1/peers/{peer_id}", "get"): {"200": "PeerView"},
+        ("/v1/peers/{peer_id}/stats", "get"): {"200": "PeerUsageStats"},
         ("/v1/peers/{peer_id}", "delete"): {"202": "OperationRecord"},
         ("/v1/peers/{peer_id}/config-template", "get"): {"200": "ConfigTemplate"},
         ("/v1/peers/{peer_id}/psk/prepare", "post"): {"200": "PskPreparation"},
@@ -656,6 +659,66 @@ def test_bad_storage_fails_startup(
         TestClient(api.create_app(service=http_node)),
     ):
         pytest.fail("Startup must not serve with unusable storage")
+
+
+@pytest.mark.parametrize("missing", [True, False], ids=["missing", "truncated"])
+def test_incomplete_restore_cannot_reactivate_revoked_legacy_peer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    http_kernel: FakeWireGuard,
+    missing: bool,
+) -> None:
+    settings = Settings(
+        api_token=SecretStr("test-secret"),
+        server_endpoint="node.example.org",
+        data_dir=tmp_path,
+    )
+    monkeypatch.setattr(api, "WireGuard", Mock(return_value=http_kernel))
+    legacy = tmp_path / "peers.json"
+    revoked = public_key(9)
+    original = json.dumps({revoked: {"allowed_ips": ["10.13.13.9/32"]}})
+    legacy.write_text(original)
+    with TestClient(api.create_app(settings)) as client:
+        (peer,) = client.get("/v1/peers", headers=AUTH).json()["items"]
+        assert peer["public_key"] == revoked and peer["applied"]
+        path = f"/v1/peers/{peer['id']}"
+        assert client.delete(path, headers=AUTH).status_code == 204
+        response = client.post(
+            "/v1/peers", headers=CREATE_HEADERS, json={"key_mode": "generated"}
+        )
+        assert response.status_code == 201
+        replacement = response.json()["peer"]
+
+    database = tmp_path / "peers.sqlite3"
+    checkpoint = database.read_bytes()
+    if missing:
+        database.unlink()
+    else:
+        database.write_bytes(b"")
+    http_kernel.events.clear()
+    with (
+        pytest.raises(StorageError, match="restore"),
+        TestClient(api.create_app(settings)) as client,
+    ):
+        pytest.fail(
+            f"Unexpected readiness {client.get('/readyz').status_code}, "
+            f"revoked peer applied: {revoked in http_kernel.peers}, "
+            f"replacement applied: {replacement['public_key'] in http_kernel.peers}"
+        )
+    assert http_kernel.events == []
+    assert legacy.read_text() == original
+    if missing:
+        assert not database.exists()
+    else:
+        assert database.read_bytes() == b""
+
+    database.write_bytes(checkpoint)
+    with TestClient(api.create_app(settings)) as client:
+        assert client.get("/readyz").status_code == 200
+        assert client.get(path, headers=AUTH).status_code == 404
+        assert set(http_kernel.peers) == {replacement["public_key"]}
+        (restored,) = client.get("/v1/peers", headers=AUTH).json()["items"]
+        assert restored["id"] == replacement["id"] and restored["applied"]
 
 
 def test_unavailable_startup_retries_in_worker_and_recovers(

@@ -233,7 +233,8 @@ Keep the entire data directory across container recreation:
 
 | File | Contents |
 | --- | --- |
-| `peers.sqlite3` | Sole source of truth for UUID peers, reserved addresses, operation history, and idempotency records. |
+| `peers.sqlite3` | Sole source of truth for UUID peers, reserved addresses, operation history, idempotency records, and per-peer usage checkpoints. |
+| `peers.sqlite3.initialized` | Records completed SQLite initialization. Keep it with the database to prevent a second legacy import after an incomplete restore. |
 | `peers.sqlite3.lock` | Interprocess lock serializing allocation, persistence, and kernel mutation. |
 | `bootstrap.json` | Pins the interface name and server address/pool to this volume. |
 | `server_private.key` | Server identity; an existing valid key is preserved rather than regenerated. |
@@ -263,11 +264,13 @@ that deployment. Other releases/configurations need an inventory and identity
 review first; arbitrary linuxserver wg-quick configurations are not an automatic
 upgrade path.
 
-Startup upgrades SQLite format `metadata.version = 1` to `2` transactionally.
-Existing SQLite and imported JSON peers start **without** a PSK, retaining their
-addresses and client configurations. Old idempotent retries keep their original
-identity even after the creation default changes. Take an offline checkpoint
-before upgrading; older images require the pre-upgrade data.
+Startup transactionally upgrades SQLite formats 1 and 2 to `metadata.version = 3`,
+adding per-peer usage checkpoints. Version 2 peers retain their PSKs. Peers
+from version 1 and legacy JSON start **without** a PSK. Existing client addresses
+and configurations stay valid. Idempotent retries keep their original peer IDs.
+Take an offline checkpoint before upgrading; older images require the pre-upgrade
+data. Accounting starts with the counters visible at the first successful sample
+after upgrade.
 
 **Provisioning integrations:** new peers default to PSKs in both key modes.
 Save the first `client_config` response, including for external keys. Set
@@ -322,6 +325,17 @@ accepted. Correct the migration input deliberately from your backup and retry.
 Once migration is recorded, SQLite exclusively owns desired state: editing
 `peers.json` does not update peers, and the application never overwrites it.
 
+After SQLite commits, startup creates `peers.sqlite3.initialized` (`0600`) before
+applying peers. Existing valid databases gain this marker on their first
+successful initialization after upgrade. When the marker exists, startup stops
+before `/readyz` becomes available if the database is missing, has zero bytes
+or contains no application tables. A valid database with zero peers still works.
+
+**Keep the marker in every backup.** If both the database and marker are
+missing, startup cannot distinguish the directory from a first installation
+and may import stale `peers.json` entries, including revoked peers. Before
+upgrading an existing SQLite deployment, verify that its database is present.
+
 Both bootstrap and storage guard the interface/address identity. An intentional
 interface or pool change needs a coordinated migration of persisted identity,
 peer allocations, and client configurations. Do not casually delete
@@ -350,7 +364,8 @@ docker inspect --format '{{.Image}}' "$CONTAINER" > "$BACKUP.image-id"
 # Also record the registry reference/digest used to deploy this container.
 # Retain the old image locally, or save it if that digest cannot be pulled again.
 docker compose stop app
-for file in server_private.key psk_master.key bootstrap.json peers.sqlite3 peers.json; do
+for file in server_private.key psk_master.key bootstrap.json \
+            peers.sqlite3 peers.sqlite3.initialized peers.json; do
   if [ -f "config/$file" ]; then sudo chmod 600 "config/$file"; fi
 done
 sudo tar --numeric-owner -cpf - -C ./config . > "$BACKUP"
@@ -535,6 +550,7 @@ OpenAPI documentation is available at `/docs` and `/redoc`, with the schema at
 | `GET` | `/v1/peers?limit=50&after=<UUID>` | Page through desired peers and kernel observations. |
 | `POST` | `/v1/peers` | Create a generated-key or external-key peer with `Idempotency-Key`. |
 | `GET` | `/v1/peers/{peer_id}` | Inspect a UUID peer, its state, and whether it is applied. |
+| `GET` | `/v1/peers/{peer_id}/stats` | [Persistent traffic totals, current rates, last handshake and activity](#persistent-per-peer-statistics) for one UUID. |
 | `GET` | `/v1/peers/{peer_id}/config-template` | Full template with placeholders for client secrets. |
 | `POST` | `/v1/peers/{peer_id}/psk/prepare` | Prepare a one-time configuration for an active peer without a PSK. |
 | `PUT` | `/v1/peers/{peer_id}/psk` | Activate the prepared PSK by `preparation_id`. |
@@ -805,7 +821,8 @@ Operations report `pending` while reconciliation retries and `complete` when
 the kernel mutation is verified. `cancelled` is terminal for a pending create
 superseded by deletion; it does not mean successful creation. Operation history
 remains available after peer deletion.
-Inspecting or deleting a missing peer returns `404`.
+Verified deletion removes the peer's usage totals. Inspecting a missing peer,
+requesting its statistics, or deleting it returns `404`.
 
 ### Errors
 
@@ -866,7 +883,8 @@ curl --fail-with-body "$API_URL/v1/system" -H "X-API-Token: $API_TOKEN"
   `tx_bytes_per_second`. RX is received by the server (client upload); TX is sent
   by the server (client download). Scope is `current_interface`, including any
   unmanaged peer awaiting reconciliation. Counters belong to currently installed
-  peers, can reset, and are not persisted historical totals.
+  peers and can reset. For cumulative usage across restarts, see
+  [per-peer statistics](#persistent-per-peer-statistics).
 - `pool`: network, capacity, reserved addresses, and available addresses.
 - `pending_operations` counts pending creates, revocations and PSK changes.
   Preparing a PSK alone does not count as a pending change. The response
@@ -908,6 +926,65 @@ observation invalidates the VPN sample and returns a safe `503`; stale samples a
 whole-system collector failures use `telemetry_unavailable`. System data and
 liveness stay available when the VPN collector fails. No sample is presented as
 an empty success or silently reused past its freshness limit.
+
+### Persistent per-peer statistics
+
+Use the UUID from peer creation or the peer list:
+
+```bash
+curl --fail-with-body "$API_URL/v1/peers/$PEER_ID/stats?activity_window_seconds=180" \
+  -H "X-API-Token: $API_TOKEN"
+```
+
+Example `200 OK` with `Cache-Control: no-store`:
+
+```json
+{
+  "last_handshake_at": 1797500000,
+  "last_seen_at": 1797500045.25,
+  "rx_bytes_total": 12884901888,
+  "tx_bytes_total": 53687091200,
+  "rx_bytes_per_second": 125460.5,
+  "tx_bytes_per_second": 842105.2,
+  "recently_active": true
+}
+```
+
+- `last_handshake_at` is the latest known handshake in Unix seconds.
+  `last_seen_at` also advances to the observation time when the server detects
+  an increase in received bytes. An initial counter alone cannot date the traffic.
+  TX alone does not confirm client activity. Unknown timestamps are `null`.
+- `recently_active` checks `last_seen_at` against the sample time, including the
+  window boundary. `activity_window_seconds` defaults to `180` and accepts
+  `1`–`3600` (`422` otherwise). Keepalives can count as activity.
+- `rx_bytes_total` counts bytes received by the server (client upload);
+  `tx_bytes_total` counts bytes sent by the server (client download). SQLite
+  keeps one cumulative record per UUID. A replacement starts its own totals
+  even if it reuses an address or public key.
+- Rates use two comparable samples of this peer and a monotonic clock. They
+  are `0` when idle and `null` on startup, after a reset or sampling failure,
+  or while the peer is absent from the interface. Other peers joining or leaving
+  do not interrupt these rates. An absent peer retains its totals and timestamps.
+
+Polling reads the latest published sample and checks that the UUID still exists.
+It never runs `wg` or increments counters. A new peer awaiting its first sample,
+a failed observation or write, or a stale sample returns `503`. Retry after the
+next sampling interval. The peer stays queryable during pending deletion; once
+revocation completes, the endpoint returns `404`.
+
+**Accuracy and billing.** Each successful VPN sampling cycle commits changed
+totals and the corresponding raw counters together. Restarting the API with the
+interface intact adds only the difference. An observed absence clears both raw
+counters before reinstallation. If a counter decreases between samples, its new
+value is counted from zero. Graceful shutdown attempts one final sample.
+
+An abrupt stop that destroys the interface can lose traffic since the last
+successful commit. `WG_TELEMETRY_INTERVAL` defaults to one second, but slow
+sampling and outages can extend that gap. A reset that catches up to the old
+counter before the next observation can also go undetected. Restoring a backup
+restores its totals, and traffic lost before the first sample cannot be recovered.
+These are WireGuard byte counts; they include protocol traffic. For billing,
+keep independent, auditable usage records and reconcile gaps before charging.
 
 ### Probes and Prometheus
 
@@ -1135,7 +1212,8 @@ replacement; repeatedly using new request keys can consume the pool.
      df -h "$WG_DATA_DIR"
      df -i "$WG_DATA_DIR"
      stat -c "%a %u:%g %n" "$WG_DATA_DIR"
-      for file in peers.sqlite3 peers.sqlite3.lock bootstrap.json server_private.key psk_master.key; do
+     for file in peers.sqlite3 peers.sqlite3.initialized peers.sqlite3.lock \
+                 bootstrap.json server_private.key psk_master.key; do
        if [ -e "$WG_DATA_DIR/$file" ]; then
          stat -c "%a %u:%g %n" "$WG_DATA_DIR/$file"
        fi
@@ -1158,7 +1236,8 @@ replacement; repeatedly using new request keys can consume the pool.
    edit `metadata.version` to force acceptance; it is not a compatibility switch.
    Invalid initial legacy input requires deliberate correction from the original
    backup; import is all-or-nothing and preserves its source.
-4. For corruption or unrecoverable identity damage, stop the service and retain
+4. For `Peer database missing or empty`, corruption or unrecoverable identity
+   damage, stop the service. Keep `peers.sqlite3.initialized` in place and retain
    the failed directory, then [restore a verified checkpoint](#restore-and-verify-a-checkpoint)
    into an empty mount with its matching image/settings. Follow the full
    [offline backup procedure](#consistent-offline-backups) for recovery copies.
@@ -1263,9 +1342,9 @@ storage, without privileged networking.
   validated settings/contracts, safe errors, canonical keys, and client rendering.
 - `health.py` / `metrics.py` / `network_metrics.py`: readiness, per-application
   Prometheus collectors, interface MTU and network namespace counters.
-- `stats.py`: VPN aggregation and counter rates; `cgroups.py`: current-cgroup CPU
-  and memory; `system_info.py`: resource/runtime composition; `telemetry.py`:
-  independent background samplers and freshness-bounded read caches.
+- `stats.py`: VPN aggregation, per-peer accounting and rates; `cgroups.py`:
+  current-cgroup CPU and memory; `system_info.py`: resource/runtime composition;
+  `telemetry.py`: independent background samplers and freshness-bounded read caches.
 - `version.py`: `VERSION` read from `pyproject.toml`; `scripts/release_metadata.py`:
   release-tag validation and monotonic alias selection.
 
@@ -1298,9 +1377,10 @@ PSK client configuration with `wg-quick`;
 checks server/client MTUs, both TCP MSS rules, a real WireGuard handshake,
 full-tunnel routing, configured DNS, and
 tunneled HTTP traffic/NAT using a controlled DNS/HTTP target on a separate network;
-checks stats/rates and CPU/RAM inside a server limited to 0.5 CPU and 256 MiB;
-then recreates the server and verifies persistence, deletion, and preserved
-server identity, repaired `0600` key permissions and no leaked temporary key files.
+and checks aggregate rates, per-peer rates and CPU/RAM usage on a server limited
+to 0.5 CPU and 256 MiB. After recreation, it verifies that per-peer totals continue
+increasing with traffic. It also checks deletion, preserved server identity,
+repaired `0600` key permissions and cleanup of temporary key files.
 Finally, it revokes the connected client while continuous HTTP
 requests are running, requires repeated failures with no recovered access, and
 checks that the target remains available. It has a 300-second overall deadline
@@ -1329,14 +1409,17 @@ path, not byte-for-byte identity with the published amd64 artifact.
 
 `scripts/smoke_lifecycle.py` checks working legacy-client DNS/HTTP/NAT before and
 after upgrade, server identity, migration, durable pending create/delete recovery
-after SIGKILL with an uncommitted SQLite transaction, same-image recreation,
-offline tar backup/restore into a new volume (bytes, modes and ownership),
+after SIGKILL with an uncommitted SQLite transaction, per-peer usage recovery,
+same-image recreation, offline tar backup/restore into a new volume (bytes,
+modes and ownership),
 read-only/corrupt/incompatible-schema rejection and recovery, and rollback plus
 re-upgrade from the pre-upgrade checkpoint. It verifies a fresh handshake with
 the old client during PSK preparation and with its updated profile after
-activation. Peer UUIDs/allocations, completed
-deletion operations and credential-free idempotency replays survive candidate
-restoration. Deleted peers remain absent at each checkpoint. It has a 600-second
+activation. It also revokes the migrated peer and verifies that a missing or
+truncated database blocks startup without reapplying that peer.
+Peer UUIDs, allocations, completed deletion operations and credential-free
+idempotency replays survive candidate restoration. Deleted peers remain
+absent at each checkpoint. The test has a 600-second
 deadline and removes all test containers, networks, archives and volumes on
 success/failure. The legacy bootstrap may make its historical outbound Internet
 check; the actual VPN/DNS traffic checks use controlled local targets.

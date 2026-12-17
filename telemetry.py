@@ -8,8 +8,8 @@ from typing import Literal
 
 from starlette.concurrency import run_in_threadpool
 
-from errors import ControlPlaneError, TelemetryError
-from models import SystemInfo, VpnStats
+from errors import ControlPlaneError, NotFoundError, TelemetryError
+from models import PeerUsageStats, SystemInfo, VpnStats
 from service import PeerService
 from stats import VpnSummary, aggregate, sample_rates
 from system_info import SystemCollector
@@ -75,7 +75,7 @@ class Telemetry:
                 self._system = (sample, time.monotonic())
                 self._system_error = None
 
-    def stats(self, window_seconds: int = 180) -> VpnStats:
+    def _fresh_vpn(self) -> tuple[VpnSummary, float]:
         with self._lock:
             summary = self._vpn
             if summary is None:
@@ -83,7 +83,18 @@ class Telemetry:
         now = time.monotonic()
         if now - summary.sample.monotonic_at > self.max_age:
             raise TelemetryError("VPN statistics sample is stale")
+        return summary, now
+
+    def stats(self, window_seconds: int = 180) -> VpnStats:
+        summary, now = self._fresh_vpn()
         return summary.response(self.service.started_at, now, window_seconds)
+
+    def peer_stats(self, peer_id: str, window_seconds: int = 180) -> PeerUsageStats:
+        # A verified deletion must take effect even between published samples.
+        if self.service.store.get_peer(peer_id) is None:
+            raise NotFoundError("Peer not found")
+        summary, _ = self._fresh_vpn()
+        return summary.peer_response(peer_id, window_seconds)
 
     def system(self) -> SystemInfo:
         with self._lock:

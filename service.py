@@ -34,8 +34,8 @@ from models import (
 )
 from networking import client_address
 from settings import Settings
-from stats import VpnSample
-from storage import OperationRecord, PeerRecord, Store
+from stats import VpnSample, observe_usage
+from storage import OperationRecord, PeerRecord, PeerUsage, Store
 from wireguard import Snapshot, WireGuard
 
 logger = logging.getLogger(__name__)
@@ -74,12 +74,36 @@ class PeerService:
             logger.warning("Initial WireGuard reconciliation is pending")
 
     def stats_sample(self) -> VpnSample:
-        """One serialized read of intent and a fresh kernel observation."""
+        """Serialize accounting with inventory changes; publish only after commit."""
         with self._mutex, self.store.lock():
             snapshot = self.snapshot(force=True)
+            sampled_at, monotonic_at = time.time(), time.monotonic()
             records = tuple(self.store.list_peers())
             pending = self.store.pending_count()
-            return VpnSample(snapshot, records, pending, time.time(), time.monotonic())
+            usage = self.store.usage_by_peer()
+            changes = []
+            reinstalled = set()
+            for record in records:
+                observed = snapshot.peers.get(record.public_key)
+                previous = usage.get(record.id)
+                if previous is None:
+                    previous = PeerUsage(record.id)
+                elif previous.last_rx_bytes is None and observed is not None:
+                    reinstalled.add(record.public_key)
+                current = observe_usage(previous, observed, sampled_at)
+                usage[record.id] = current
+                if current != previous:
+                    changes.append(current)
+            self.store.save_usage(changes, sampled_at)
+            return VpnSample(
+                snapshot,
+                records,
+                pending,
+                sampled_at,
+                monotonic_at,
+                usage,
+                frozenset(reinstalled),
+            )
 
     def _record(self, peer_id: str) -> PeerRecord:
         peer = self.store.get_peer(peer_id)
@@ -161,6 +185,11 @@ class PeerService:
                 for peer in self.store.list_peers()
                 if peer.state != "deleting"
             }
+            # Reconciliation can restore a peer before telemetry ever sees the
+            # empty interface. Changing an existing peer in place keeps counters.
+            self.store.mark_absent(
+                [desired[key].id for key in desired.keys() - snapshot.peers.keys()]
+            )
             changes = [key for key in snapshot.peers if key not in desired]
             changes.extend(
                 key for key, peer in desired.items() if not snapshot.matches(peer)
@@ -319,6 +348,8 @@ class PeerService:
             try:
                 snapshot = self.snapshot(force=True)
                 if not snapshot.matches(peer):
+                    if peer.public_key not in snapshot.peers:
+                        self.store.mark_absent([peer.id])
                     self._write_peer(peer.public_key, peer)
                     snapshot = self.snapshot(force=True)
                 if peer.psk_pending and snapshot.matches(peer):

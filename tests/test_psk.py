@@ -38,6 +38,7 @@ def test_sqlite_v1_upgrade_preserves_plain_pending_peer_and_original_retry(
         public_key(9), "10.13.13.9", "old", hashlib.sha256(original).hexdigest()
     )
     with closing(sqlite3.connect(store.path)) as db, db:
+        db.execute("DROP TABLE peer_usage")
         db.execute("DROP TABLE peer_psks")
         db.execute("UPDATE metadata SET version = 1")
     node = restart(http_node)
