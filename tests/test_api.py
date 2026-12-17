@@ -21,7 +21,7 @@ from models import PeerPage
 from service import PeerService
 from settings import Settings
 from version import VERSION
-from wireguard import PeerStats, WireGuard
+from wireguard import PeerStats, Snapshot, WireGuard
 
 AUTH = {"X-API-Token": "test-secret"}
 CREATE_HEADERS = AUTH | {"Idempotency-Key": "request-1"}
@@ -229,6 +229,33 @@ def test_generated_creation_defaults_replay_and_one_time_credentials(
     )
     assert_error(conflict, 409, "conflict")
     assert http_kernel.generated == 1 and http_kernel.events == events
+
+
+def test_created_response_reuses_verified_observation(
+    client: TestClient,
+    http_kernel: HTTPWireGuard,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    snapshot = http_kernel.snapshot
+
+    def observe_once_after_add() -> Snapshot:
+        observed = snapshot()
+        if observed.peers:
+            http_kernel.fail_observe = True
+        return observed
+
+    monkeypatch.setattr(http_kernel, "snapshot", observe_once_after_add)
+    response = client.post(
+        "/v1/peers", headers=CREATE_HEADERS, json={"key_mode": "generated"}
+    )
+    assert response.status_code == 201
+    body = response.json()
+    assert body["operation"]["status"] == "complete"
+    peer = body["peer"]
+    assert peer["state"] == "active"
+    assert peer["applied"] is True
+    assert peer["observation"]["public_key"] == peer["public_key"]
+    assert peer["observation"]["allowed_ips"] == [f"{peer['address']}/32"]
 
 
 def test_external_slash_public_key_is_reachable_by_uuid_and_deletable(

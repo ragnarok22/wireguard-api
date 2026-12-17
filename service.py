@@ -101,25 +101,30 @@ class PeerService:
             else snapshot.peers.get(record.public_key),
         )
 
-    def _apply(self, operation: OperationRecord) -> OperationRecord:
+    def _apply(
+        self, operation: OperationRecord
+    ) -> tuple[OperationRecord, Snapshot | None]:
+        snapshot: Snapshot | None = None
         try:
             if operation.kind == "create":
                 peer = self._record(operation.peer_id)
                 self._install(peer)
-                if not self.snapshot(force=True).matches(peer):
+                snapshot = self.snapshot(force=True)
+                if not snapshot.matches(peer):
                     raise WireGuardError("Peer application could not be verified")
             else:
                 self.backend.remove_peer(operation.public_key)
-                if operation.public_key in self.snapshot(force=True).peers:
+                snapshot = self.snapshot(force=True)
+                if operation.public_key in snapshot.peers:
                     raise WireGuardError("Peer revocation could not be verified")
             self.store.complete_operation(operation.id)
-            return replace(operation, status="complete", error=None)
+            return replace(operation, status="complete", error=None), snapshot
         except ControlPlaneError as exc:
             try:
                 self.store.fail_operation(operation.id, exc.code)
             except ControlPlaneError:
                 logger.warning("Pending operation could not record its last error")
-            return replace(operation, error=exc.code)
+            return replace(operation, error=exc.code), snapshot
         finally:
             self._snapshot = None
 
@@ -205,7 +210,7 @@ class PeerService:
                 )
             # Reconcile exclusivity before allocation; failures cannot free addresses.
             self.reconcile()
-            snapshot = self.snapshot()
+            server_key = self.snapshot().public_key
             address = self._address(request.address)
             private_key = None
             public_key = request.public_key
@@ -215,16 +220,10 @@ class PeerService:
             peer, operation = self.store.create_peer(
                 public_key, address, request_key, fingerprint, psk
             )
-            operation = self._apply(operation)
+            operation, snapshot = self._apply(operation)
             peer = replace(
                 peer, state="active" if operation.status == "complete" else "pending"
             )
-            # A failed post-write observation must not lose the durable operation ID
-            # or newly generated credentials. Return accepted, not false success.
-            try:
-                snapshot = self.snapshot(force=True)
-            except WireGuardError:
-                snapshot = Snapshot(snapshot.public_key, {})
             return CreateResult(
                 peer=self._view(peer, snapshot),
                 operation=operation,
@@ -234,7 +233,7 @@ class PeerService:
                 else client_config(
                     self.settings,
                     address,
-                    snapshot.public_key,
+                    snapshot.public_key if snapshot is not None else server_key,
                     private_key or "<YOUR_PRIVATE_KEY>",
                     psk,
                 ),
@@ -281,7 +280,8 @@ class PeerService:
     def delete(self, peer_id: str) -> OperationRecord:
         with self._mutex, self.store.lock():
             # Intent is stored even if the interface is currently unavailable.
-            return self._apply(self.store.request_delete(peer_id))
+            operation, _ = self._apply(self.store.request_delete(peer_id))
+            return operation
 
     def get(self, peer_id: str) -> PeerView:
         return self._view(self._record(peer_id), self.snapshot())
