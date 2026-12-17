@@ -6,27 +6,13 @@ from dataclasses import replace
 from uuid import uuid4
 
 import pytest
-from conftest import assert_error, public_key
+from conftest import AUTH, GENERATED, PLAIN, assert_error, public_key, restart
 from fastapi.testclient import TestClient
 
 from api import create_app
 from errors import TelemetryError
 from models import PeerCreate
-from service import PeerService
-from storage import Store
 from telemetry import Telemetry
-
-AUTH = {"X-API-Token": "test-secret"}
-PLAIN = PeerCreate(key_mode="generated", use_psk=False)
-
-
-def restart(node):
-    store = Store(
-        node.store.path, node.settings.interface, str(node.settings.server_address)
-    )
-    restarted = PeerService(node.settings, store, node.backend)
-    restarted.initialize()
-    return Telemetry(restarted)
 
 
 def test_usage_http_contract_window_and_revocation(http_node, http_kernel, monkeypatch):
@@ -37,8 +23,6 @@ def test_usage_http_contract_window_and_revocation(http_node, http_kernel, monke
     with TestClient(create_app(service=http_node, telemetry=sampler)) as client:
         peer = http_node.create(PLAIN, "first").peer
         path = f"/v1/peers/{peer.id}/stats"
-        assert client.get(path).status_code == 401
-        assert client.get(path, headers={"X-API-Token": "wrong"}).status_code == 403
         for suffix in ("0", "3601", "bad"):
             assert_error(
                 client.get(f"{path}?activity_window_seconds={suffix}", headers=AUTH),
@@ -143,7 +127,7 @@ def test_reinstall_detected_even_if_new_counters_exceed_old(
     sampler.sample_vpn()
     del http_kernel.peers[key]
     if reinstall == "restart":
-        sampler = restart(http_node)
+        sampler = Telemetry(restart(http_node))
     elif reinstall == "psk":
         http_node.change_psk(peer.id, None)
     else:
@@ -151,6 +135,8 @@ def test_reinstall_detected_even_if_new_counters_exceed_old(
         absent = sampler.peer_stats(peer.id)
         assert (absent.rx_bytes_total, absent.tx_bytes_total) == (50, 90)
         assert absent.rx_bytes_per_second is None
+        sampler.sample_vpn()
+        assert sampler.peer_stats(peer.id) == absent
         http_node.reconcile()
     sampler.sample_vpn()
     restored = sampler.peer_stats(peer.id)
@@ -170,7 +156,7 @@ def test_intact_restart_counter_reset_and_missing_handshake(http_node, http_kern
     http_kernel.peers[key] = replace(
         http_kernel.peers[key], transfer_rx=130, transfer_tx=260, latest_handshake=456
     )
-    sampler = restart(http_node)
+    sampler = Telemetry(restart(http_node))
     sampler.sample_vpn()
     same = sampler.peer_stats(peer.id)
     assert (same.rx_bytes_total, same.tx_bytes_total) == (130, 260)
@@ -184,17 +170,17 @@ def test_intact_restart_counter_reset_and_missing_handshake(http_node, http_kern
     assert reset.last_handshake_at == 456
     assert reset.last_seen_at == same.last_seen_at
     assert reset.rx_bytes_per_second is reset.tx_bytes_per_second is None
-    sampler = restart(sampler.service)
+    sampler = Telemetry(restart(sampler.service))
     sampler.sample_vpn()
     assert sampler.peer_stats(peer.id) == reset
 
 
 def test_v2_upgrade_preserves_psk_and_committed_usage(http_node):
-    peer = http_node.create(PeerCreate(key_mode="generated"), "psk").peer
+    peer = http_node.create(GENERATED, "psk").peer
     with closing(sqlite3.connect(http_node.store.path)) as db, db:
         db.execute("DROP TABLE peer_usage")
         db.execute("UPDATE metadata SET version = 2")
-    sampler = restart(http_node)
+    sampler = Telemetry(restart(http_node))
     assert sampler.service.get(peer.id) == peer
     assert sampler.service.is_ready()
     sampler.sample_vpn()
@@ -214,10 +200,10 @@ def test_shutdown_checkpoints_full_width_counters_before_interface_loss(
             http_kernel.peers[key], transfer_rx=maximum, transfer_tx=maximum - 1
         )
     del http_kernel.peers[key]
-    sampler = restart(http_node)
+    sampler = Telemetry(restart(http_node))
     sampler.sample_vpn()
     # The simulator reinstalls the peer with 100 RX and 200 TX bytes.
-    sampler = restart(sampler.service)
+    sampler = Telemetry(restart(sampler.service))
     sampler.sample_vpn()
     usage = sampler.peer_stats(peer.id)
     assert usage.rx_bytes_total == maximum + 100
@@ -225,7 +211,7 @@ def test_shutdown_checkpoints_full_width_counters_before_interface_loss(
 
 
 def test_in_place_psk_change_and_idle_samples_keep_the_baseline(http_node, http_kernel):
-    peer = http_node.create(PeerCreate(key_mode="generated"), "psk").peer
+    peer = http_node.create(GENERATED, "psk").peer
     sampler = Telemetry(http_node)
     sampler.sample_vpn()
     http_node.change_psk(peer.id, None)

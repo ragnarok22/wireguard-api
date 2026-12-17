@@ -1,11 +1,13 @@
 """Authenticated, versioned HTTP contracts over the peer service."""
 
 import hmac
-from typing import Annotated
+from collections.abc import Callable, Coroutine
+from typing import Annotated, Any, override
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
 from fastapi.security import APIKeyHeader
 
 import errors
@@ -27,6 +29,12 @@ from service import PeerService
 from storage import OperationRecord
 from telemetry import Telemetry
 
+WindowSeconds = Annotated[int, Query(ge=1, le=3600)]
+
+
+def _pending_headers(location: str) -> dict[str, str]:
+    return {"Location": location, "Retry-After": "5"}
+
 
 def _conflict_response(*conflicts: type[errors.ConflictError]) -> dict[str, object]:
     examples = {
@@ -43,7 +51,7 @@ def _conflict_response(*conflicts: type[errors.ConflictError]) -> dict[str, obje
 def build_router(service: PeerService, telemetry: Telemetry) -> APIRouter:
     scheme = APIKeyHeader(name="X-API-Token", auto_error=False)
 
-    async def authenticate(token: Annotated[str | None, Depends(scheme)]) -> None:
+    def authenticate(token: str | None) -> None:
         if token is None:
             raise HTTPException(status_code=401, detail="API token required")
         if not hmac.compare_digest(
@@ -51,9 +59,24 @@ def build_router(service: PeerService, telemetry: Telemetry) -> APIRouter:
         ):
             raise HTTPException(status_code=403, detail="Invalid authentication token")
 
+    class AuthenticatedRoute(APIRoute):
+        @override
+        def get_route_handler(
+            self,
+        ) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+            handler = super().get_route_handler()
+
+            async def authenticated(request: Request) -> Response:
+                # FastAPI parses the body before resolving dependencies.
+                authenticate(await scheme(request))
+                return await handler(request)
+
+            return authenticated
+
     router = APIRouter(
         prefix="/v1",
-        dependencies=[Depends(authenticate)],
+        route_class=AuthenticatedRoute,
+        dependencies=[Depends(scheme)],  # Expose the security scheme in OpenAPI.
         responses={
             code: {"model": ErrorResponse} for code in (401, 403, 404, 409, 422, 503)
         },
@@ -96,12 +119,14 @@ def build_router(service: PeerService, telemetry: Telemetry) -> APIRouter:
             raise errors.InputError("Peer creation does not accept query parameters")
         result = service.create(body, idempotency_key)
         response.headers["Cache-Control"] = "no-store"
-        response.headers["Location"] = f"/v1/peers/{result.peer.id}"
+        location = f"/v1/peers/{result.peer.id}"
         if result.operation.status == "pending":
             response.status_code = 202
-            response.headers["Retry-After"] = "5"
-        elif result.replayed:
-            response.status_code = 200
+            response.headers.update(_pending_headers(location))
+        else:
+            response.headers["Location"] = location
+            if result.replayed:
+                response.status_code = 200
         return result
 
     @router.get("/peers/{peer_id}", response_model=PeerView, tags=["peers"])
@@ -114,7 +139,7 @@ def build_router(service: PeerService, telemetry: Telemetry) -> APIRouter:
     def peer_stats(
         peer_id: UUID,
         response: Response,
-        activity_window_seconds: Annotated[int, Query(ge=1, le=3600)] = 180,
+        activity_window_seconds: WindowSeconds = 180,
     ) -> PeerUsageStats:
         """Return totals and sampled rates. A handshake or RX marks activity."""
         response.headers["Cache-Control"] = "no-store"
@@ -133,10 +158,7 @@ def build_router(service: PeerService, telemetry: Telemetry) -> APIRouter:
             return JSONResponse(
                 content=operation_to_json(operation),
                 status_code=202,
-                headers={
-                    "Location": f"/v1/operations/{operation.id}",
-                    "Retry-After": "5",
-                },
+                headers=_pending_headers(f"/v1/operations/{operation.id}"),
             )
         return Response(status_code=204)
 
@@ -172,8 +194,7 @@ def build_router(service: PeerService, telemetry: Telemetry) -> APIRouter:
         peer = service.change_psk(str(peer_id), preparation_id)
         if not peer.applied:
             response.status_code = 202
-            response.headers["Location"] = f"/v1/peers/{peer_id}"
-            response.headers["Retry-After"] = "5"
+            response.headers.update(_pending_headers(f"/v1/peers/{peer_id}"))
         return peer
 
     @router.put(
@@ -213,7 +234,7 @@ def build_router(service: PeerService, telemetry: Telemetry) -> APIRouter:
     @router.get("/stats", response_model=VpnStats, tags=["statistics"])
     def stats(
         response: Response,
-        handshake_window_seconds: Annotated[int, Query(ge=1, le=3600)] = 180,
+        handshake_window_seconds: WindowSeconds = 180,
     ) -> VpnStats:
         response.headers["Cache-Control"] = "no-store"
         return telemetry.stats(handshake_window_seconds)

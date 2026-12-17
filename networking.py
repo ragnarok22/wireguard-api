@@ -8,6 +8,7 @@ from typing import TypeGuard
 def is_interface_name(value: object) -> TypeGuard[str]:
     return (
         isinstance(value, str)
+        and value not in (".", "..")
         and re.fullmatch(r"[A-Za-z0-9_.][A-Za-z0-9_.-]{0,14}", value) is not None
     )
 

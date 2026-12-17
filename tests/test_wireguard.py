@@ -8,6 +8,7 @@ import pytest
 
 from errors import ControlPlaneError, WireGuardError
 from psk import psk_digest
+from storage import PeerRecord
 from wireguard import PeerStats, Snapshot, WireGuard
 
 SERVER_KEY = base64.b64encode(bytes(range(32))).decode("ascii")
@@ -124,6 +125,18 @@ def test_header_only_is_a_successful_empty_snapshot(wg, run, fwmark):
     assert wg.snapshot() == Snapshot(SERVER_KEY, {})
 
 
+def test_applied_peer_retains_full_uint64_transfer_counters(wg, run):
+    maximum = 2**64 - 1
+    run.return_value.stdout = (
+        HEADER
+        + f"{PEER_KEY}\t(none)\t(none)\t10.0.0.2/32\t0\t{maximum}\t{maximum}\toff\n"
+    )
+    snapshot = wg.snapshot()
+    assert snapshot.is_applied(PeerRecord("peer", PEER_KEY, "10.0.0.2", "active", 0))
+    peer = snapshot.peers[PEER_KEY]
+    assert peer.transfer_rx == peer.transfer_tx == maximum
+
+
 @pytest.mark.parametrize("keepalive", ["off", "0", "65535"])
 def test_unset_peer_values_and_multiple_keys(wg, run, keepalive):
     run.return_value.stdout = (
@@ -185,10 +198,13 @@ def test_malformed_dump_is_rejected_without_leaking_secrets(wg, run, caplog, dum
         (4, "1.2"),
         (4, ""),
         (4, "１"),
+        (4, str(2**64)),
         (5, "-1"),
         (5, "+1"),
+        (5, str(2**64)),
         (6, "-2"),
         (6, " 2"),
+        (6, str(2**64)),
         (7, "-3"),
         (7, "no"),
         (7, "65536"),

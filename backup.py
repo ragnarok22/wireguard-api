@@ -3,7 +3,6 @@
 import base64
 import hashlib
 import os
-import shutil
 import sqlite3
 import stat
 import tarfile
@@ -12,25 +11,28 @@ import time
 from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import BinaryIO
+from typing import IO, BinaryIO
 
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from pydantic import AwareDatetime, BaseModel, ConfigDict
 
-from backup_crypto import MAX_ARCHIVE, decrypt, encrypt
+from backup_crypto import CHUNK, MAX_ARCHIVE, decrypt, encrypt
 from bootstrap import pinned_key
 from errors import StorageError
 from keys import read_private
 from psk import load_cipher
 from settings import NodeBinding
-from storage import SCHEMA_VERSION, Store
+from storage import Store
 from storage_lock import StorageLock, directory_lock
+from storage_schema import SCHEMA_VERSION
 from version import VERSION
 
 DATABASE = "peers.sqlite3"
 REQUIRED = {DATABASE, f"{DATABASE}.initialized", "bootstrap.json", "server_private.key"}
 OPTIONAL = {"psk_master.key", "peers.json"}
 MANIFEST = "manifest.json"
+MAX_MANIFEST = 4096
+MAX_AUXILIARY = 16 * 1024**2
 
 
 class Manifest(BaseModel):
@@ -70,10 +72,37 @@ def _check(root: Path, binding: NodeBinding) -> str:
     return public
 
 
+def _private_file(path: Path) -> BinaryIO:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    return os.fdopen(fd, "wb")
+
+
+def _reserve_node_file(name: str, size: int, remaining: int) -> int:
+    if not 0 <= size <= remaining or (name != DATABASE and size > MAX_AUXILIARY):
+        raise StorageError("Unsafe node file: exceeds backup size limit")
+    return remaining - size
+
+
+def _copy_exact(source: IO[bytes], output: BinaryIO, size: int) -> None:
+    """Reject a file that shrank or grew since its size was checked."""
+    while size:
+        block = source.read(min(size, CHUNK))
+        if not block:
+            raise StorageError("Truncated backup entry")
+        output.write(block)
+        size -= len(block)
+    if source.read(1):
+        raise StorageError("Backup entry exceeds expected size")
+
+
 def _snapshot(root: Path, stage: Path, binding: NodeBinding) -> datetime:
     """Serialize with provisioning (including first PSK), deletions and telemetry."""
     lock = StorageLock(root / f"{DATABASE}.lock", 5)
-    with directory_lock(root), lock.acquire(read_only=True):
+    with (
+        directory_lock(root),
+        lock.acquire(read_only=True),
+        store_at(root, binding).read_only() as db,
+    ):
         created = datetime.now(UTC)
         deadline = time.monotonic() + 4
 
@@ -81,20 +110,24 @@ def _snapshot(root: Path, stage: Path, binding: NodeBinding) -> datetime:
             if time.monotonic() > deadline:
                 raise StorageError("Snapshot timed out; retry or use an offline backup")
 
-        with (
-            store_at(root, binding).read_only() as db,
-            closing(sqlite3.connect(stage / DATABASE)) as destination,
-        ):
-            db.backup(destination, pages=256, progress=progress)
-            destination.execute("PRAGMA journal_mode = DELETE")
+        # Count committed pages, including the WAL, in the same read transaction.
+        pages = db.execute("PRAGMA page_count").fetchone()[0]
+        page_size = db.execute("PRAGMA page_size").fetchone()[0]
+        remaining = _reserve_node_file(DATABASE, pages * page_size, MAX_ARCHIVE)
         for name in (REQUIRED - {DATABASE}) | (OPTIONAL & set(os.listdir(root))):
             fd = os.open(root / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             with os.fdopen(fd, "rb") as source:
                 info = os.fstat(fd)
-                if not stat.S_ISREG(info.st_mode) or info.st_size > 16 * 1024**2:
+                if not stat.S_ISREG(info.st_mode):
                     raise StorageError("Invalid node file")
-                with (stage / name).open("xb") as output:
-                    shutil.copyfileobj(source, output)
+                remaining = _reserve_node_file(name, info.st_size, remaining)
+                with _private_file(stage / name) as output:
+                    _copy_exact(source, output, info.st_size)
+
+        _private_file(stage / DATABASE).close()
+        with closing(sqlite3.connect(stage / DATABASE)) as destination:
+            db.backup(destination, pages=256, progress=progress)
+            destination.execute("PRAGMA journal_mode = DELETE")
         return created
 
 
@@ -112,8 +145,6 @@ def backup(root: Path, binding: NodeBinding, password: bytes, output: BinaryIO) 
         created = _snapshot(root, stage, binding)
         public = _check(stage, binding)
         names = REQUIRED | (OPTIONAL & set(os.listdir(stage)))
-        if sum((stage / name).stat().st_size for name in names) > MAX_ARCHIVE:
-            raise StorageError("Node exceeds backup size limit")
         manifest = Manifest(
             format_version=1,
             app_version=VERSION,
@@ -123,7 +154,11 @@ def backup(root: Path, binding: NodeBinding, password: bytes, output: BinaryIO) 
             server_public_key=public,
             sha256=_hashes(stage, names),
         )
-        (stage / MANIFEST).write_text(manifest.model_dump_json())
+        payload = manifest.model_dump_json().encode()
+        if len(payload) > MAX_MANIFEST:
+            raise StorageError("Backup manifest exceeds size limit")
+        with _private_file(stage / MANIFEST) as stream:
+            stream.write(payload)
         with tarfile.open(fileobj=raw, mode="w:gz", format=tarfile.USTAR_FORMAT) as tar:
             for name in sorted(names | {MANIFEST}):
                 tar.add(stage / name, arcname=name, recursive=False)
@@ -142,18 +177,18 @@ def _unpack(raw: BinaryIO, stage: Path) -> set[str]:
                 or name in names
                 or member.type != tarfile.REGTYPE
                 or member.issparse()
-                or not 0 <= member.size <= remaining
-                or (name == MANIFEST and member.size > 4096)
+                or (name == MANIFEST and not 0 <= member.size <= MAX_MANIFEST)
             ):
                 raise StorageError("Unsafe or unexpected archive entry")
-            remaining -= member.size
+            if name != MANIFEST:
+                remaining = _reserve_node_file(name, member.size, remaining)
             names.add(name)
             source = tar.extractfile(member)
             if source is None:
                 raise StorageError("Unreadable archive entry")
-            with source, (stage / name).open("xb") as output:
+            with source, _private_file(stage / name) as output:
                 os.fchmod(output.fileno(), 0o600)
-                shutil.copyfileobj(source, output)
+                _copy_exact(source, output, member.size)
                 output.flush()
                 os.fsync(output.fileno())
     if not REQUIRED | {MANIFEST} <= names:

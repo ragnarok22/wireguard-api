@@ -103,27 +103,30 @@ def test_unknown_affinity_with_unlimited_quota_has_unknown_capacity(
 
 @pytest.mark.parametrize("version", [1, 2])
 @pytest.mark.parametrize(
-    "kind", ["usage", "quota", "zero_quota", "period", "zero_period", "missing"]
+    "kind",
+    ["usage", "quota", "zero_quota", "period", "zero_period", "missing", "overflow"],
 )
 def test_invalid_cpu_data_does_not_invalidate_memory(tmp_path, version, kind) -> None:
     reader, _, group = tree(tmp_path, version)
-    if version == 2:
-        if kind == "usage":
-            write(group / "cpu.stat", "usage_usec -1")
-        elif kind == "missing":
+    if kind in ("usage", "overflow"):
+        usage = "-1" if kind == "usage" else "9" * 400
+        if version == 2:
+            write(group / "cpu.stat", f"usage_usec {usage}")
+        else:
+            write(group / "cpuacct.usage", usage)
+    elif kind == "missing":
+        if version == 2:
             write(group / "cpu.stat", "user_usec 1")
         else:
-            quota = {"quota": "invalid", "zero_quota": "0"}.get(kind, "200000")
-            period = {"period": "invalid", "zero_period": "0"}.get(kind, "100000")
-            write(group / "cpu.max", f"{quota} {period}")
+            (group / "cpuacct.usage").unlink()
     else:
-        if kind in ("usage", "missing"):
-            (group / "cpuacct.usage").unlink() if kind == "missing" else write(
-                group / "cpuacct.usage", "-1"
-            )
+        quota = {"quota": "invalid", "zero_quota": "0"}.get(kind, "200000")
+        period = {"period": "invalid", "zero_period": "0"}.get(kind, "100000")
+        if version == 2:
+            write(group / "cpu.max", f"{quota} {period}")
         else:
-            filename = "cpu.cfs_quota_us" if "quota" in kind else "cpu.cfs_period_us"
-            write(group / filename, "0" if kind.startswith("zero") else "bad")
+            write(group / "cpu.cfs_quota_us", quota)
+            write(group / "cpu.cfs_period_us", period)
     result = reader.read()
     assert result.cpu is None and result.memory is not None
 
@@ -135,7 +138,7 @@ def test_incomplete_v1_quota_hierarchy_is_unavailable(tmp_path) -> None:
 
 
 @pytest.mark.parametrize("version", [1, 2])
-@pytest.mark.parametrize("kind", ["usage", "limit", "zero", "missing"])
+@pytest.mark.parametrize("kind", ["usage", "limit", "zero", "missing", "overflow"])
 def test_invalid_memory_does_not_invalidate_cpu(tmp_path, version, kind) -> None:
     reader, root, group = tree(tmp_path, version)
     memory = group if version == 2 else root / "memory/app"
@@ -146,7 +149,7 @@ def test_invalid_memory_does_not_invalidate_cpu(tmp_path, version, kind) -> None
     else:
         write(
             memory / (used if kind == "usage" else limit),
-            "0" if kind == "zero" else "-1",
+            {"zero": "0", "overflow": str(2**64)}.get(kind, "-1"),
         )
     result = reader.read()
     assert result.memory is None and result.cpu is not None

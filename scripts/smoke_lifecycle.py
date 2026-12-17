@@ -9,7 +9,6 @@ import base64
 import json
 import uuid
 
-from scripts.smoke_container import TARGET_SCRIPT
 from scripts.smoke_helpers import DockerCommandError, DockerSmoke, cleanup_docker
 
 SNAPSHOT_SCRIPT = """
@@ -55,43 +54,8 @@ class LifecycleSmoke(DockerSmoke):
         body: dict | None = None,
         request_key: str = "lifecycle",
     ) -> tuple[int, str]:
-        args = [
-            "exec",
-            self.server,
-            "curl",
-            "--silent",
-            "--show-error",
-            "--max-time",
-            "3",
-            "--write-out",
-            "\n%{http_code}",
-            "--request",
-            method,
-            "--header",
-            f"X-API-Token: {self.token}",
-        ]
-        if body is not None:
-            args.extend(
-                [
-                    "--header",
-                    "Content-Type: application/json",
-                    "--header",
-                    f"Idempotency-Key: {request_key}",
-                    "--data",
-                    json.dumps(body),
-                ]
-            )
-        content, status = self.command(*args, f"http://127.0.0.1:8008{path}").rsplit(
-            "\n", 1
-        )
-        return int(status), content
-
-    def ip(self, container: str, network: str) -> str:
-        return self.command(
-            "inspect",
-            container,
-            "--format",
-            f'{{{{(index .NetworkSettings.Networks "{network}").IPAddress}}}}',
+        return self.api_request(
+            self.server, path, method, body, token=self.token, request_key=request_key
         )
 
     def helper(
@@ -276,16 +240,7 @@ class LifecycleSmoke(DockerSmoke):
         if reconnect:
             self.command("exec", self.client, "wg-quick", "down", "/tmp/wgc.conf")
         else:
-            self.command(
-                "exec",
-                "-i",
-                self.client,
-                "sh",
-                "-c",
-                "umask 077; cat > /tmp/wgc.conf",
-                input_text=self.client_config,
-            )
-        # Fixed commands; key-bearing configuration travels over stdin only.
+            self.write_config(self.client, self.client_config)
         self.command("exec", self.client, "wg-quick", "up", "/tmp/wgc.conf")
         self.command("exec", self.server, "iptables", "-P", "FORWARD", "DROP")
         assert "dev wgc" in self.command(
@@ -294,25 +249,9 @@ class LifecycleSmoke(DockerSmoke):
         server_ip = self.ip(self.server, self.egress)
 
         def traffic() -> bool:
-            source = self.command(
-                "exec",
-                self.client,
-                "curl",
-                "--noproxy",
-                "*",
-                "--fail",
-                "--silent",
-                "--show-error",
-                "--max-time",
-                "3",
-                "http://egress.smoke.test:8080/",
-            )
-            handshakes = self.command(
-                "exec", self.server, "wg", "show", "wg0", "latest-handshakes"
-            )
-            return source == server_ip and any(
-                line.split()[0] == self.active_key and int(line.split()[1]) > 0
-                for line in handshakes.splitlines()
+            source = self.http_source(self.client, "egress.smoke.test")
+            return source == server_ip and self.has_handshake(
+                self.server, "wg0", self.active_key
             )
 
         self.wait_for(traffic, "client handshake, configured DNS and tunneled HTTP/NAT")
@@ -322,11 +261,24 @@ class LifecycleSmoke(DockerSmoke):
         assert status == 200, "Peer list unavailable"
         return json.loads(content)["items"]
 
-    def verify_candidate(self, expected: dict[str, tuple[str, str]]) -> None:
+    def verify_identity(self) -> None:
         status, content = self.request("/v1/server")
         assert status == 200 and json.loads(content)["public_key"] == self.server_key, (
             "Server identity changed"
         )
+
+    def verify_migration(self, active: dict) -> dict:
+        self.verify_identity()
+        (peer,) = self.peers()
+        assert peer["public_key"] == self.active_key and not peer["psk_enabled"]
+        assert [peer["address"] + "/32"] == active["allowed_ips"]
+        return peer
+
+    def start_and_verify(
+        self, volume: str, expected: dict[str, tuple[str, str]]
+    ) -> None:
+        self.start(self.candidate, volume)
+        self.verify_identity()
         actual = {
             peer["public_key"]: (peer["id"], peer["address"]) for peer in self.peers()
         }
@@ -363,7 +315,12 @@ class LifecycleSmoke(DockerSmoke):
         assert replay["operation"]["status"] == "complete"
         assert replay["private_key"] is None and replay["client_config"] is None
 
-    def expect_blocked(self, reason: str) -> None:
+    def expect_blocked(
+        self, reason: str, *, readonly: bool = False, empty_query: tuple[str, ...] = ()
+    ) -> None:
+        """A rejected restore must leave the entire volume untouched."""
+        before = self.snapshot(self.restored)
+        self.start(self.candidate, self.restored, readonly=readonly, ready=False)
         self.wait_for(
             lambda: reason in self.command("logs", self.server),
             f"startup to reject {reason}",
@@ -372,16 +329,19 @@ class LifecycleSmoke(DockerSmoke):
         try:
             status, _ = self.request("/readyz")
         except DockerCommandError:
-            return  # API never started: rejected before it can accept writes.
-        assert status != 200, "Invalid storage must never be ready"
+            pass  # Rejected before the API started.
+        else:
+            assert status != 200, "Invalid storage must never be ready"
+        if empty_query:
+            assert not self.command("exec", self.server, "wg", "show", *empty_query)
+        self.stop()
+        assert self.snapshot(self.restored) == before, (
+            "Rejected startup modified storage"
+        )
 
     def run(self) -> None:
-        self.platform = self.command(
-            "image", "inspect", self.candidate, "--format", "{{.Os}}/{{.Architecture}}"
-        )
-        self.previous_platform = self.command(
-            "image", "inspect", self.previous, "--format", "{{.Os}}/{{.Architecture}}"
-        )
+        self.platform = self.image_platform(self.candidate)
+        self.previous_platform = self.image_platform(self.previous)
         assert self.platform == self.previous_platform, (
             "Use a native v0.4.2 image rebuilt from its release source on arm64"
         )
@@ -394,46 +354,10 @@ class LifecycleSmoke(DockerSmoke):
             self.command("volume", "create", volume)
         for network in (self.transport, self.egress):
             self.command("network", "create", network)
-        self.command(
-            "run",
-            "--detach",
-            "--name",
-            self.target,
-            "--platform",
-            self.platform,
-            "--network",
-            self.egress,
-            "--entrypoint",
-            "python",
-            self.candidate,
-            "-u",
-            "-c",
-            TARGET_SCRIPT,
+        self.target_ip = self.start_target(
+            self.candidate, self.platform, self.target, self.egress
         )
-        self.target_ip = self.ip(self.target, self.egress)
-        self.command(
-            "run",
-            "--detach",
-            "--name",
-            self.client,
-            "--platform",
-            self.platform,
-            "--network",
-            self.transport,
-            "--cap-add",
-            "NET_ADMIN",
-            "--sysctl",
-            "net.ipv4.conf.all.src_valid_mark=1",
-            "--entrypoint",
-            "sleep",
-            self.candidate,
-            "infinity",
-        )
-        resolver = self.command("exec", self.client, "cat", "/etc/resolv.conf")
-        self.command("exec", self.client, "resolvconf", "-u")
-        self.command(
-            "exec", "-i", self.client, "resolvconf", "-a", "eth0", input_text=resolver
-        )
+        self.start_client(self.candidate, self.platform, self.client, self.transport)
 
         self.stage = "v0.4.2 live peers and pre-upgrade backup"
         self.start(self.previous, self.original, legacy=True)
@@ -476,19 +400,13 @@ class LifecycleSmoke(DockerSmoke):
 
         self.stage = "old-image to candidate-image upgrade"
         self.start(self.candidate, self.original)
-        migrated = self.peers()
-        assert len(migrated) == 1 and migrated[0]["public_key"] == self.active_key
-        assert not migrated[0]["psk_enabled"]
-        assert migrated[0]["address"] + "/32" == active["allowed_ips"][0]
-        assert (
-            json.loads(self.request("/v1/server")[1])["public_key"] == self.server_key
-        )
+        migrated = self.verify_migration(active)
         assert (
             self.snapshot(self.original)["peers.json"] == legacy_snapshot["peers.json"]
         )
-        expected = {self.active_key: (migrated[0]["id"], migrated[0]["address"])}
+        expected = {self.active_key: (migrated["id"], migrated["address"])}
         self.configure_client(reconnect=True)
-        self.usage_path = f"/v1/peers/{migrated[0]['id']}/stats"
+        self.usage_path = f"/v1/peers/{migrated['id']}/stats"
 
         def usage_recorded() -> bool:
             status, content = self.request(self.usage_path)
@@ -562,14 +480,12 @@ class LifecycleSmoke(DockerSmoke):
             "an interrupted, uncommitted database write",
         )
         self.stop(crash=True)
-        self.start(self.candidate, self.original)
-        self.verify_candidate(expected)
+        self.start_and_verify(self.original, expected)
         self.configure_client(reconnect=True)
 
         self.stage = "candidate recreation and offline backup"
         self.stop()
-        self.start(self.candidate, self.original)
-        self.verify_candidate(expected)
+        self.start_and_verify(self.original, expected)
         self.stage = "live diagnostics and encrypted backup"
         self.online_backup()
         self.configure_client(reconnect=True)
@@ -577,20 +493,14 @@ class LifecycleSmoke(DockerSmoke):
         self.stage = "offline full-directory backup and restore"
         candidate_snapshot = self.backup(self.original, "candidate.tar")
         self.restore(self.restored, "candidate.tar", candidate_snapshot)
-        self.start(self.candidate, self.restored)
-        self.verify_candidate(expected)
+        self.start_and_verify(self.restored, expected)
         self.configure_client(reconnect=True)
         self.stop()
         print("Crash recovery, recreation and fresh-volume backup restoration passed")
 
         self.stage = "read-only storage rejection and recovery"
         before = self.snapshot(self.restored)
-        self.start(self.candidate, self.restored, readonly=True, ready=False)
-        self.expect_blocked("Invalid or inaccessible bootstrap identity")
-        self.stop()
-        assert self.snapshot(self.restored) == before, (
-            "Read-only startup modified storage"
-        )
+        self.expect_blocked("Invalid or inaccessible bootstrap identity", readonly=True)
 
         self.stage = "missing or substituted server key on a recreated interface"
         key_file = "/source/server_private.key"
@@ -606,16 +516,13 @@ class LifecycleSmoke(DockerSmoke):
                     "replacement",
                     key_file,
                 )
-            damaged = self.snapshot(self.restored)
-            self.start(self.candidate, self.restored, ready=False)
-            self.expect_blocked("Invalid or inaccessible bootstrap identity")
-            assert not self.command("exec", self.server, "wg", "show", "interfaces")
-            self.stop()
-            assert self.snapshot(self.restored) == damaged, "Server identity changed"
+            self.expect_blocked(
+                "Invalid or inaccessible bootstrap identity",
+                empty_query=("interfaces",),
+            )
         self.helper(self.restored, "mv", saved_key, key_file)
         assert self.snapshot(self.restored) == before
-        self.start(self.candidate, self.restored)
-        self.verify_candidate(expected)
+        self.start_and_verify(self.restored, expected)
         self.stop()
         print("Lost and substituted server keys blocked; original identity restored")
 
@@ -628,13 +535,7 @@ class LifecycleSmoke(DockerSmoke):
             "db = sqlite3.connect('/source/peers.sqlite3'); "
             "db.execute('UPDATE metadata SET version = 99'); db.commit(); db.close()",
         )
-        incompatible = self.snapshot(self.restored)
-        self.start(self.candidate, self.restored, ready=False)
         self.expect_blocked("Peer storage schema or network identity mismatch")
-        self.stop()
-        assert self.snapshot(self.restored) == incompatible, (
-            "Unsupported schema must not be silently rewritten"
-        )
 
         self.stage = "corrupted database rejection and restore"
         self.helper(
@@ -644,13 +545,7 @@ class LifecycleSmoke(DockerSmoke):
             "from pathlib import Path; "
             "Path('/source/peers.sqlite3').write_bytes(b'corrupt')",
         )
-        damaged = self.snapshot(self.restored)
-        self.start(self.candidate, self.restored, ready=False)
         self.expect_blocked("Peer storage unavailable")
-        self.stop()
-        assert self.snapshot(self.restored) == damaged, (
-            "Corrupted database must not be silently reset"
-        )
         self.stage = "restore encrypted live snapshot into an empty volume"
         assert self.snapshot(self.recovery) == {}
         self.helper(
@@ -663,8 +558,7 @@ class LifecycleSmoke(DockerSmoke):
             "Path('/source'))",
             input_text=self.password,
         )
-        self.start(self.candidate, self.recovery)
-        self.verify_candidate(expected)
+        self.start_and_verify(self.recovery, expected)
         self.configure_client(reconnect=True)
         self.stop()
         print(
@@ -692,12 +586,7 @@ class LifecycleSmoke(DockerSmoke):
         # Re-upgrading that checkpoint is also a supported recovery operation.
         legacy_input = self.snapshot(self.restored)["peers.json"]
         self.start(self.candidate, self.restored)
-        remigrated = self.peers()
-        assert len(remigrated) == 1 and remigrated[0]["public_key"] == self.active_key
-        assert remigrated[0]["address"] + "/32" == active["allowed_ips"][0]
-        assert (
-            json.loads(self.request("/v1/server")[1])["public_key"] == self.server_key
-        )
+        peer = self.verify_migration(active)
         self.configure_client(reconnect=True)
         print(
             "Pre-upgrade backup rollback and re-upgrade: "
@@ -705,7 +594,6 @@ class LifecycleSmoke(DockerSmoke):
         )
 
         self.stage = "opt-in PSK migration of the original client"
-        peer = remigrated[0]
         path = f"/v1/peers/{peer['id']}/psk"
         status, content = self.request(f"{path}/prepare", "POST")
         assert status == 200
@@ -737,14 +625,10 @@ class LifecycleSmoke(DockerSmoke):
         assert self.snapshot(self.restored)["peers.json"] == legacy_input
         for command in (("truncate", "-s", "0"), ("rm",)):
             self.helper(self.restored, *command, "/source/peers.sqlite3")
-            damaged = self.snapshot(self.restored)
-            self.start(self.candidate, self.restored, ready=False)
             self.expect_blocked(
-                "Peer database missing or empty; restore a complete backup"
+                "Peer database missing or empty; restore a complete backup",
+                empty_query=("wg0", "peers"),
             )
-            assert not self.command("exec", self.server, "wg", "show", "wg0", "peers")
-            self.stop()
-            assert self.snapshot(self.restored) == damaged, "Inventory was recreated"
         print("Missing and truncated databases blocked before legacy peer reactivation")
 
     def cleanup(self) -> None:

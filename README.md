@@ -180,7 +180,7 @@ values take precedence. Compose passes the application settings below.
 | --- | --- | --- |
 | `API_TOKEN` | Required | Nonempty shared secret for `X-API-Token`; the old default token is rejected. |
 | `SERVER_ENDPOINT` | Required | Reachable IPv4 address or hostname with optional UDP port. A missing port becomes `51820`, independently of `WG_LISTEN_PORT`. `vpn.example.com` is rejected; IPv6 endpoint literals are unsupported. |
-| `WG_INTERFACE` | `wg0` | Exclusive WireGuard interface; container bootstrap creates or validates it. Linux interface name, at most 15 characters. |
+| `WG_INTERFACE` | `wg0` | Exclusive WireGuard interface; container bootstrap creates or validates it. Use up to 15 characters. The Linux names `.` and `..` are invalid. |
 | `WG_SERVER_ADDRESS` | `10.13.13.1/24` | Usable IPv4 server address and pool prefix, `/16`–`/30`. Network, broadcast, and server addresses are unavailable to clients. |
 | `WG_LISTEN_PORT` | `51820` | Container WireGuard UDP listener, integer `1`–`65535`. |
 | `WG_MTU` | `1420` | Server WireGuard interface MTU in bytes (`576`–`9000`), applied at container bootstrap. |
@@ -250,6 +250,12 @@ permissions; existing server-key permissions are repaired to `0600`. Client
 private keys are never persisted. Use the [local CLI](#local-administration)
 for live backups. Stop the service before copying the directory directly.
 
+Startup and backup verification check the SQLite schema, peer IDs, addresses,
+pending operations, PSK state and traffic counters. Each pending operation must
+match its reserved peer, key and address. Completed and cancelled operations
+remain in the history after revocation. If a check fails, preserve the data
+directory and run `./wireguard-api doctor` before attempting recovery.
+
 Before upgrading a node whose `bootstrap.json` lacks `server_public_key`,
 compare the current server public key with the `[Peer]` public key in a trusted
 client profile. Bootstrap derives the initial value from the existing private
@@ -317,10 +323,12 @@ use `./wireguard-api backup verify backups/node.tar.enc --image IMAGE` with
 the matching image already available locally.
 
 Allow temporary space for the database snapshot and compressed archive.
-The tool limits archived data to 4 GiB, each auxiliary node file to 16 MiB
-and the SQLite copy to approximately four seconds. For larger installations,
-custom mounts, legacy nodes without a pinned key, extra files under `/config`,
-or pre-upgrade rollback, retain a [full offline checkpoint](#consistent-offline-backups).
+The combined node files and the compressed payload each have a 4 GiB limit.
+Creation and verification also enforce a 16 MiB limit per auxiliary node file
+and 4 KiB for the manifest. The SQLite copy has about four seconds to finish.
+For larger installations, custom mounts, legacy nodes without a pinned key,
+extra files under `/config`, or pre-upgrade rollback, retain a
+[full offline checkpoint](#consistent-offline-backups).
 
 ### Restore a node
 
@@ -422,7 +430,8 @@ For a deployment using the old API's `peers.json`:
    legacy inventory.
 3. Set the required token and real endpoint. Match `WG_INTERFACE` and
    `WG_SERVER_ADDRESS` to the intended existing node identity and client pool.
-4. Validate the entire legacy inventory. Each entry must have a canonical
+4. Use a regular `peers.json` file. Symlinks and special files are rejected.
+   Validate the entire inventory. Each entry must have a canonical, nonzero
    WireGuard public key and exactly `{"allowed_ips": ["10.13.13.2/32"]}` with
    one IPv4 `/32` inside the pool. Duplicate JSON keys, duplicate client
    addresses, server/network/broadcast addresses, extra fields, multiple
@@ -652,8 +661,9 @@ export API_URL="http://127.0.0.1:8008"
 export API_TOKEN="replace-with-your-deployment-token"
 ```
 
-Every `/v1` endpoint requires `X-API-Token`: missing headers return `401`, invalid
-tokens return `403`. `/livez`, `/readyz`, and `/metrics` are public. Generated
+Every `/v1` endpoint checks `X-API-Token` before parsing the request body.
+Missing headers return `401` and invalid tokens return `403`, even for malformed
+JSON. `/livez`, `/readyz`, and `/metrics` are public. Generated
 OpenAPI documentation is available at `/docs` and `/redoc`, with the schema at
 `/openapi.json`; use **Authorize** in `/docs` to supply the token.
 
@@ -775,8 +785,9 @@ settings. Keep both saved files private; both contain the client's private key.
 ### External keys and requested addresses
 
 To keep private-key generation on the client, use `key_mode: "external"` and a
-canonical base64 WireGuard public key encoding 32 bytes. Generated mode forbids
-a supplied public key. External mode always returns `private_key: null`.
+canonical base64 WireGuard public key encoding 32 bytes. An all-zero key or the
+server's own public key returns `422`. Generated mode forbids a supplied public
+key. External mode always returns `private_key: null`.
 With a PSK, `client_config` contains the PSK and `<YOUR_PRIVATE_KEY>` **once**.
 Replace that placeholder locally before importing. Without a PSK,
 `client_config` is null; use the template endpoint.
@@ -956,8 +967,10 @@ API errors have a stable JSON shape. For example, `POST /v1/peers` returns
 ```
 
 Use `code` for program logic. `detail` is a human-readable message and its
-wording may change. Clients that previously matched `code == "conflict"` can
-handle all conflicts by HTTP status `409` and use these codes for specific actions:
+wording may change. Validation errors report known fields once and omit
+submitted values and unknown field names. Clients that previously matched
+`code == "conflict"` can handle all conflicts by HTTP status `409` and use
+these codes for specific actions:
 
 | `409` code | Cause and suggested action |
 | --- | --- |
@@ -1114,8 +1127,9 @@ curl --fail-with-body "$API_URL/metrics"
 ```
 
 `/livez` returns `200` with `status: "alive"` and the application version.
-`/readyz` verifies store integrity/identity, fresh kernel inventory, no pending
-operations, and exact desired/observed peer convergence. It returns `200` for
+`/readyz` checks the `peers.sqlite3.initialized` marker, storage integrity and
+identity, and the absence of pending operations. It verifies that a fresh
+kernel inventory matches the desired peers and PSKs. It returns `200` for
 `ready`, or `503` for `not_ready`, with `version`, `uptime_seconds`, `interface`,
 and a nullable safe `reason`. Runtime backend failure keeps liveness available
 while readiness is `503` and reconciliation retries. Invalid settings, bootstrap

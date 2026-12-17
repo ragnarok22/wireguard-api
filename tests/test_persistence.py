@@ -1,4 +1,3 @@
-import base64
 import json
 import os
 import sqlite3
@@ -6,22 +5,62 @@ import subprocess
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
+from conftest import public_key as key
 
+import storage_lock
 from errors import ConflictError, NotFoundError, StorageError
 from storage import Store
 
 
-def key(number=1):
-    return base64.b64encode(bytes([number]) * 32).decode()
-
-
 def store_at(tmp_path, **kwargs):
     return Store(tmp_path / "peers.sqlite3", "wg0", "10.0.0.1/24", **kwargs)
+
+
+@contextmanager
+def failing_write(monkeypatch, failure="commit"):
+    """Simulate disk failure inside a real transaction, then restore SQLite."""
+    connect = sqlite3.connect
+
+    class FailedWrite(sqlite3.Connection):
+        def execute(self, sql, *args):
+            if (
+                failure == "insert"
+                and sql.startswith("INSERT INTO operations")
+                and args[0][4] == key(2)
+            ):
+                raise sqlite3.OperationalError("disk full")
+            return super().execute(sql, *args)
+
+        def commit(self):
+            if failure == "commit":
+                raise sqlite3.OperationalError("disk full")
+            super().commit()
+
+    def failed(*args, **kwargs):
+        return connect(*args, **kwargs, factory=FailedWrite)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", failed)
+        with pytest.raises(StorageError, match="^Peer storage unavailable$"):
+            yield
+
+
+@pytest.fixture
+def legacy_inventory(tmp_path):
+    legacy = tmp_path / "peers.json"
+    original = json.dumps(
+        {
+            key(): {"allowed_ips": ["10.0.0.2/32"]},
+            key(2): {"allowed_ips": ["10.0.0.3/32"]},
+        }
+    ).encode()
+    legacy.write_bytes(original)
+    return legacy, original, store_at(tmp_path, legacy_path=legacy)
 
 
 def test_write_denied_reports_failure_without_losing_reservation(tmp_path, monkeypatch):
@@ -72,17 +111,33 @@ def test_invalid_interface_rejected_before_creating_storage(tmp_path, interface)
     assert not (tmp_path / "peers.db").exists()
 
 
-def test_corrupt_legacy_is_never_overwritten_or_partially_imported(tmp_path):
+def rejected_inventory(tmp_path, original):
     legacy = tmp_path / "peers.json"
-    original = b'{"broken"'
     legacy.write_bytes(original)
     store = store_at(tmp_path, legacy_path=legacy)
     with pytest.raises(StorageError):
         store.initialize()
     assert legacy.read_bytes() == original
+    return legacy, store
+
+
+def test_corrupt_legacy_is_never_overwritten_or_partially_imported(tmp_path):
+    legacy, store = rejected_inventory(tmp_path, b'{"broken"')
     legacy.write_text(json.dumps({key(): {"allowed_ips": ["10.0.0.2/32"]}}))
     store.initialize()
     assert len(store.list_peers()) == 1
+
+
+def test_legacy_import_will_not_follow_links(tmp_path):
+    target = tmp_path / "not-inventory"
+    target.write_text("{}")
+    legacy = tmp_path / "peers.json"
+    legacy.symlink_to(target)
+    store = store_at(tmp_path, legacy_path=legacy)
+    with pytest.raises(StorageError, match="Cannot read legacy"):
+        store.initialize()
+    assert not (tmp_path / "peers.sqlite3.initialized").exists()
+    assert legacy.is_symlink()
 
 
 def test_lifecycle_durable_replay_history_and_pagination(tmp_path):
@@ -262,16 +317,8 @@ def test_missing_mutation_is_not_found(tmp_path, method):
         store.fail_operation("missing", "error")
 
 
-def test_migration_is_once_only_and_original_preserved(tmp_path):
-    legacy = tmp_path / "peers.json"
-    original = json.dumps(
-        {
-            key(): {"allowed_ips": ["10.0.0.2/32"]},
-            key(2): {"allowed_ips": ["10.0.0.3/32"]},
-        }
-    ).encode()
-    legacy.write_bytes(original)
-    store = store_at(tmp_path, legacy_path=legacy)
+def test_migration_is_once_only_and_original_preserved(tmp_path, legacy_inventory):
+    legacy, original, store = legacy_inventory
     store.initialize()
     peers = store.list_peers()
     assert len(peers) == 2
@@ -327,6 +374,8 @@ def test_external_marker_blocks_reset_migration_even_without_inventory(tmp_path)
     legacy.write_text(json.dumps({key(): {"allowed_ips": ["10.0.0.2/32"]}}))
     with pytest.raises(StorageError, match="restore"):
         store_at(tmp_path, legacy_path=legacy).initialize()
+    with pytest.raises(StorageError, match="migration"):
+        store.health_check()
     assert store.list_peers() == []
 
 
@@ -396,18 +445,12 @@ def test_failed_marker_publication_retries_from_committed_sqlite(
     ],
 )
 def test_invalid_migration_rejects_entire_inventory(tmp_path, invalid):
-    legacy = tmp_path / "peers.json"
     inventory = {key(): {"allowed_ips": ["10.0.0.2/32"]}}
     if isinstance(invalid, dict):
         inventory.update(invalid)
     else:
         inventory = invalid
-    original = json.dumps(inventory).encode()
-    legacy.write_bytes(original)
-    store = store_at(tmp_path, legacy_path=legacy)
-    with pytest.raises(StorageError):
-        store.initialize()
-    assert legacy.read_bytes() == original
+    legacy, store = rejected_inventory(tmp_path, json.dumps(inventory).encode())
     legacy.write_text("{}")
     store.initialize()
     assert store.list_peers() == []
@@ -415,26 +458,21 @@ def test_invalid_migration_rejects_entire_inventory(tmp_path, invalid):
 
 
 def test_duplicate_json_keys_rejected(tmp_path):
-    legacy = tmp_path / "peers.json"
-    legacy.write_text(f'{{"{key()}": {{}}, "{key()}": {{}}}}')
-    original = legacy.read_bytes()
-    with pytest.raises(StorageError):
-        store_at(tmp_path, legacy_path=legacy).initialize()
-    assert legacy.read_bytes() == original
+    rejected_inventory(tmp_path, f'{{"{key()}": {{}}, "{key()}": {{}}}}'.encode())
 
 
-@pytest.mark.parametrize(
-    "error", [PermissionError("private path"), UnicodeError("bad")]
-)
-def test_legacy_read_error_is_safe_and_retryable(tmp_path, monkeypatch, error):
+@pytest.mark.parametrize("issue", ["fifo", "encoding"])
+def test_legacy_read_error_is_safe_and_retryable(tmp_path, issue):
     legacy = tmp_path / "peers.json"
-    legacy.write_text("{}")
+    if issue == "fifo":
+        os.mkfifo(legacy)
+    else:
+        legacy.write_bytes(b"\xff")
     store = store_at(tmp_path, legacy_path=legacy)
-    with monkeypatch.context() as patch:
-        patch.setattr(Path, "read_text", Mock(side_effect=error))
-        with pytest.raises(StorageError, match="Cannot read legacy"):
-            store.initialize()
-    assert legacy.read_text() == "{}"
+    with pytest.raises(StorageError, match="Cannot read legacy"):
+        store.initialize()
+    legacy.unlink()
+    legacy.write_text("{}")
     store.initialize()
 
 
@@ -535,6 +573,7 @@ def test_stable_reentrant_lock_and_instance_thread_exclusion(tmp_path):
         store.initialize()
         lock_path = Path(str(store.path) + ".lock")
         inode = lock_path.stat().st_ino
+        lock_path.chmod(0o644)
         with store.lock():
             pass
         with pytest.raises(StorageError, match="timed out"):
@@ -587,21 +626,20 @@ def test_process_lock_exclusion(tmp_path):
         "lock_timeout=0.02); "
         "s.initialize()"
     )
-    with store.lock():
-        result = subprocess.run(
+
+    def initialize():
+        return subprocess.run(
             [sys.executable, "-c", code, str(store.path)],
             capture_output=True,
             text=True,
             timeout=5,
         )
+
+    with store.lock():
+        result = initialize()
         assert result.returncode != 0
         assert "StorageError: Storage lock timed out" in result.stderr
-    result = subprocess.run(
-        [sys.executable, "-c", code, str(store.path)],
-        capture_output=True,
-        text=True,
-        timeout=5,
-    )
+    result = initialize()
     assert result.returncode == 0, result.stderr
 
 
@@ -635,6 +673,39 @@ def test_lock_io_failure_is_reported(tmp_path, monkeypatch):
     store.initialize()
 
 
+def test_lock_rejects_replaced_inode_during_acquisition(tmp_path, monkeypatch):
+    store = store_at(tmp_path)
+    lock = tmp_path / "peers.sqlite3.lock"
+    flock = storage_lock.fcntl.flock
+
+    def replace_lock(fd, flags):
+        flock(fd, flags)
+        lock.rename(tmp_path / "previous")
+        lock.touch(mode=0o600)
+
+    monkeypatch.setattr(storage_lock.fcntl, "flock", replace_lock)
+    with pytest.raises(StorageError, match="lock"):
+        store.initialize()
+    assert not store.path.exists()
+
+
+def test_lock_rejects_nonregular_file_and_does_not_chmod_it(tmp_path):
+    store = store_at(tmp_path)
+    lock = tmp_path / "peers.sqlite3.lock"
+    os.mkfifo(lock)
+    original = lock.stat().st_mode
+    with pytest.raises(StorageError, match="lock"):
+        store.initialize()
+    assert lock.stat().st_mode == original
+
+
+def test_lock_does_not_mask_io_failures_in_the_protected_operation(tmp_path):
+    store = store_at(tmp_path)
+    with pytest.raises(OSError, match="failed write"), store.lock():
+        raise OSError("failed write")
+    store.initialize()
+
+
 @pytest.mark.parametrize("failure", ["open", "chmod"])
 def test_database_permission_failure_prevents_initialization(
     tmp_path, monkeypatch, failure
@@ -657,6 +728,8 @@ def test_database_permission_failure_prevents_initialization(
         if failure == "open":
             patch.setattr("storage.os.open", deny_database_open)
         else:
+            store.path.touch()
+            store.path.chmod(0o644)
             patch.setattr("storage.os.fchmod", deny_database_chmod)
         connect = Mock()
         patch.setattr("storage.sqlite3.connect", connect)
@@ -708,6 +781,101 @@ def test_deleting_record_without_intent_is_rejected(tmp_path):
     assert store.get_operation(create.id).status == "complete"
 
 
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "CREATE VIEW unexpected AS SELECT * FROM peers",
+        "ALTER TABLE metadata ADD COLUMN unexpected TEXT",
+        "INSERT INTO peer_usage VALUES ('missing','0','0',NULL,NULL,NULL,NULL,0)",
+        "UPDATE peers SET address = '192.0.2.2'",
+        "UPDATE peers SET address = '10.0.0.2/32'",
+        "UPDATE peers SET public_key = 'invalid'",
+        f"UPDATE peers SET public_key = '{key(0)}'",
+        "UPDATE peers SET id = 'not-a-uuid', state = 'active'",
+        "UPDATE peers SET created_at = 'not a timestamp'",
+        "UPDATE operations SET id = 'not-a-uuid'",
+        "UPDATE operations SET id = replace(id, '-', '')",
+        "UPDATE operations SET created_at = 1e999",
+        "UPDATE operations SET kind = 'delete'",
+        "DELETE FROM operations",
+        "DELETE FROM peers",
+        "INSERT INTO peer_usage SELECT id,'bad','0',NULL,NULL,NULL,NULL,0 FROM peers",
+        "INSERT INTO peer_usage SELECT id,'1','0','2','0',NULL,NULL,0 FROM peers",
+        "INSERT INTO peer_usage SELECT id,'1','0','1',NULL,NULL,NULL,0 FROM peers",
+        "INSERT INTO peer_usage SELECT id,'0','0',NULL,NULL,'bad',NULL,0 FROM peers",
+    ],
+)
+def test_startup_and_inspection_reject_inconsistent_inventory(tmp_path, statement):
+    store = store_at(tmp_path)
+    store.initialize()
+    _, operation = store.create_peer(key(), "10.0.0.2")
+    if statement.startswith("UPDATE peers"):
+        store.complete_operation(operation.id)
+    assert_damage_rejected(store, statement)
+
+
+@pytest.mark.parametrize(
+    ("active", "damage"),
+    [
+        (True, "UPDATE peer_psks SET status = 'invalid'"),
+        (True, "UPDATE peer_psks SET status = 'enabling', preparation_id = NULL"),
+        (True, "UPDATE peer_psks SET preparation_id = 'not-a-uuid'"),
+        (False, "UPDATE peer_psks SET status = 'disabling'"),
+    ],
+)
+def test_invalid_psk_intent_cannot_be_inspected_or_replayed(tmp_path, active, damage):
+    store = store_at(tmp_path)
+    store.initialize()
+    _, operation = store.create_peer(key(), "10.0.0.2", psk=key(3))
+    if active:
+        store.complete_operation(operation.id)
+    assert_damage_rejected(store, damage)
+
+
+def assert_damage_rejected(store, damage):
+    with closing(sqlite3.connect(store.path)) as db, db:
+        db.execute("PRAGMA ignore_check_constraints = ON")
+        db.execute(damage)
+    for check in (store.inspect, store.initialize):
+        with pytest.raises(StorageError):
+            check()
+
+
+def test_completion_rolls_back_if_reservation_no_longer_matches(tmp_path):
+    store = store_at(tmp_path)
+    store.initialize()
+    _, operation = store.create_peer(key(), "10.0.0.2")
+    with closing(sqlite3.connect(store.path)) as db, db:
+        db.execute("UPDATE peers SET address = '10.0.0.3'")
+    with pytest.raises(StorageError):
+        store.complete_operation(operation.id)
+    assert store.pending_operations() == [operation]
+
+
+def test_readiness_requires_the_initialization_marker(tmp_path):
+    store = store_at(tmp_path)
+    store.initialize()
+    (tmp_path / "peers.sqlite3.initialized").unlink()
+    with pytest.raises(StorageError, match="marker"):
+        store.health_check()
+
+
+def test_inspection_requires_current_schema_and_intact_constraints(tmp_path):
+    store = store_at(tmp_path)
+    store.initialize()
+    with closing(sqlite3.connect(store.path)) as db, db:
+        db.execute("DROP TABLE peer_usage")
+        db.execute("UPDATE metadata SET version = 2")
+    with pytest.raises(StorageError, match="schema"):
+        store.inspect()
+    store.initialize()
+    with closing(sqlite3.connect(store.path)) as db, db:
+        db.execute("PRAGMA ignore_check_constraints = ON")
+        db.execute("UPDATE metadata SET singleton = 2")
+    with pytest.raises(StorageError, match="identity mismatch"):
+        store.inspect()
+
+
 def test_integrity_check_reports_non_ok_result(tmp_path, monkeypatch):
     store = store_at(tmp_path)
     store.initialize()
@@ -715,7 +883,7 @@ def test_integrity_check_reports_non_ok_result(tmp_path, monkeypatch):
 
     class DamagedConnection(sqlite3.Connection):
         def execute(self, sql, *args):
-            if sql == "PRAGMA quick_check":
+            if sql in ("PRAGMA quick_check", "PRAGMA integrity_check"):
                 return super().execute("SELECT 'damaged' AS integrity")
             return super().execute(sql, *args)
 
@@ -725,6 +893,8 @@ def test_integrity_check_reports_non_ok_result(tmp_path, monkeypatch):
     monkeypatch.setattr("storage.sqlite3.connect", damaged)
     with pytest.raises(StorageError, match="integrity check"):
         store.health_check()
+    with pytest.raises(StorageError, match="integrity check"):
+        store.inspect()
 
 
 @pytest.mark.parametrize("kind", ["create", "delete"])
@@ -738,19 +908,8 @@ def test_commit_failure_keeps_pending_replay_and_releases_connection(
         store.complete_operation(operation.id)
         operation = store.request_delete(peer.id)
         peer = store.get_peer(peer.id)
-    real_connect = sqlite3.connect
-
-    class FailedCommit(sqlite3.Connection):
-        def commit(self):
-            raise sqlite3.OperationalError("private diagnostic")
-
-    def failed(*args, **kwargs):
-        return real_connect(*args, **kwargs, factory=FailedCommit)
-
-    with monkeypatch.context() as patch:
-        patch.setattr("storage.sqlite3.connect", failed)
-        with pytest.raises(StorageError, match="^Peer storage unavailable$"):
-            store.complete_operation(operation.id)
+    with failing_write(monkeypatch):
+        store.complete_operation(operation.id)
     assert store.get_peer(peer.id) == peer
     assert store.pending_operations() == [operation]
     store.complete_operation(operation.id)
@@ -766,19 +925,8 @@ def test_failed_delete_request_keeps_original_create_intent(tmp_path, monkeypatc
     peer, create = store.create_peer(key(), "10.0.0.2", "request", "fingerprint")
     store.fail_operation(create.id, "create not applied")
     pending = store.get_operation(create.id)
-    real_connect = sqlite3.connect
-
-    class FailedCommit(sqlite3.Connection):
-        def commit(self):
-            raise sqlite3.OperationalError("disk full")
-
-    def failed(*args, **kwargs):
-        return real_connect(*args, **kwargs, factory=FailedCommit)
-
-    with monkeypatch.context() as patch:
-        patch.setattr("storage.sqlite3.connect", failed)
-        with pytest.raises(StorageError):
-            store.request_delete(peer.id)
+    with failing_write(monkeypatch):
+        store.request_delete(peer.id)
     assert store.get_peer(peer.id) == peer
     assert store.get_operation(create.id) == pending
     assert store.find_request("request") == pending
@@ -801,41 +949,11 @@ def test_unsupported_table_structure_rejected_before_use(tmp_path, table):
 
 @pytest.mark.parametrize("failure", ["insert", "commit"])
 def test_migration_sql_failure_rolls_back_every_import_and_marker(
-    tmp_path, monkeypatch, failure
+    tmp_path, legacy_inventory, monkeypatch, failure
 ):
-    legacy = tmp_path / "peers.json"
-    original = json.dumps(
-        {
-            key(): {"allowed_ips": ["10.0.0.2/32"]},
-            key(2): {"allowed_ips": ["10.0.0.3/32"]},
-        }
-    ).encode()
-    legacy.write_bytes(original)
-    store = store_at(tmp_path, legacy_path=legacy)
-    real_connect = sqlite3.connect
-
-    class FailedImport(sqlite3.Connection):
-        def execute(self, sql, *args):
-            if (
-                failure == "insert"
-                and sql.startswith("INSERT INTO operations")
-                and args[0][4] == key(2)
-            ):
-                raise sqlite3.OperationalError("disk full")
-            return super().execute(sql, *args)
-
-        def commit(self):
-            if failure == "commit":
-                raise sqlite3.OperationalError("disk full")
-            super().commit()
-
-    def failed(*args, **kwargs):
-        return real_connect(*args, **kwargs, factory=FailedImport)
-
-    with monkeypatch.context() as patch:
-        patch.setattr("storage.sqlite3.connect", failed)
-        with pytest.raises(StorageError):
-            store.initialize()
+    legacy, original, store = legacy_inventory
+    with failing_write(monkeypatch, failure):
+        store.initialize()
     assert legacy.read_bytes() == original
     assert not (tmp_path / "peers.sqlite3.initialized").exists()
     store.initialize()

@@ -46,22 +46,6 @@ for name in ('wg', 'ip', 'sysctl', 'iptables'):
     path.chmod(0o700)
 """
 
-KEY_CHECK = """
-import os
-import stat
-from pathlib import Path
-
-path = Path('/config/server_private.key')
-if path.exists():
-    info = path.lstat()
-    assert stat.S_ISREG(info.st_mode), 'Key must be a regular file'
-    assert stat.S_IMODE(info.st_mode) == 0o600, 'Key permissions must be 0600'
-    assert info.st_uid == os.geteuid(), 'Key owner differs from bootstrap owner'
-    assert info.st_gid == os.getegid(), 'Key group differs from bootstrap group'
-assert not list(Path('/config').glob('.bootstrap-*')), 'Leaked publication file'
-assert not Path('/tmp/server.key').exists(), 'Leaked legacy temporary key'
-"""
-
 
 class BootstrapSmoke(DockerSmoke):
     def __init__(self, image: str) -> None:
@@ -139,22 +123,10 @@ class BootstrapSmoke(DockerSmoke):
         self.command(*args, self.image)
 
     def request(self, path: str, token: str | None = None) -> int:
-        args = [
-            "exec",
-            self.server,
-            "curl",
-            "--silent",
-            "--show-error",
-            "--max-time",
-            "2",
-            "--output",
-            "/dev/null",
-            "--write-out",
-            "%{http_code}",
-        ]
-        if token is not None:
-            args.extend(["--header", f"X-API-Token: {token}"])
-        return int(self.command(*args, f"http://127.0.0.1:8008{path}"))
+        return self.api_request(self.server, path, token=token)[0]
+
+    def public_key(self) -> str:
+        return self.command("exec", self.server, "wg", "show", "wg0", "public-key")
 
     def ready(self) -> None:
         self.wait_for(lambda: self.request("/readyz") == 200, "default readiness", 30)
@@ -163,7 +135,7 @@ class BootstrapSmoke(DockerSmoke):
         assert self.request("/v1/peers") == 401
         assert self.request("/v1/peers", "invalid") == 403
         assert self.request("/v1/peers", self.token) == 200
-        self.command("exec", self.server, "python", "-c", KEY_CHECK)
+        self.check_server_key(self.server)
 
     def remove(self) -> None:
         self.command("rm", "--force", self.server)
@@ -188,7 +160,7 @@ class BootstrapSmoke(DockerSmoke):
                     continue
                 raise AssertionError("API accepted HTTP after failed bootstrap")
             time.sleep(0.5)
-        self.command("exec", self.server, "python", "-c", KEY_CHECK)
+        self.check_server_key(self.server, required=False)
         # Compare private material internally; never return it to host diagnostics.
         self.command(
             "exec",
@@ -230,9 +202,7 @@ class BootstrapSmoke(DockerSmoke):
                 assert result.returncode != 0 and "API_TOKEN" in result.stderr, (
                     "Compose must reject missing/empty authentication configuration"
                 )
-            self.platform = self.command(
-                "image", "inspect", self.image, "--format", "{{.Os}}/{{.Architecture}}"
-            )
+            self.platform = self.image_platform(self.image)
             wrappers = self.volume("wrappers")
             self.helper(wrappers, PREPARE_WRAPPERS)
             for index, token in enumerate((None, "", " \t", "default_token_change_me")):
@@ -253,9 +223,7 @@ class BootstrapSmoke(DockerSmoke):
             volume = self.volume("default")
             self.start(volume, token=self.token)
             self.ready()
-            public = self.command(
-                "exec", self.server, "wg", "show", "wg0", "public-key"
-            )
+            public = self.public_key()
             address = json.loads(
                 self.command(
                     "exec", self.server, "ip", "-j", "address", "show", "dev", "wg0"
@@ -298,10 +266,7 @@ class BootstrapSmoke(DockerSmoke):
             self.ready()
             self.command("restart", self.server)
             self.ready()
-            assert (
-                self.command("exec", self.server, "wg", "show", "wg0", "public-key")
-                == public
-            )
+            assert self.public_key() == public
             self.remove()
             self.helper(
                 volume,
@@ -312,10 +277,7 @@ class BootstrapSmoke(DockerSmoke):
             self.start(volume, token=self.token)
             self.ready()
             assert self.request("/v1/peers", old_token) == 403
-            assert (
-                self.command("exec", self.server, "wg", "show", "wg0", "public-key")
-                == public
-            )
+            assert self.public_key() == public
             self.remove()
 
             failures = [

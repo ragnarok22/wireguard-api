@@ -28,15 +28,22 @@ def observe_usage(
 ) -> PeerUsage:
     """A missing peer loses its baseline, never its accumulated traffic."""
     if peer is None:
+        if previous.last_rx_bytes is None:
+            return previous
         return replace(previous, last_rx_bytes=None, last_tx_bytes=None)
-    rx = _increment(peer.transfer_rx, previous.last_rx_bytes)
-    tx = _increment(peer.transfer_tx, previous.last_tx_bytes)
     handshake = previous.last_handshake_at
     seen = previous.last_seen_at
     latest = peer.latest_handshake
     if latest is not None and (handshake or 0) < latest <= sampled_at:
         handshake = latest
         seen = max(seen or 0, latest)
+    elif (
+        peer.transfer_rx == previous.last_rx_bytes
+        and peer.transfer_tx == previous.last_tx_bytes
+    ):
+        return previous
+    rx = _increment(peer.transfer_rx, previous.last_rx_bytes)
+    tx = _increment(peer.transfer_tx, previous.last_tx_bytes)
     # An initial nonzero counter has no timestamp. Only an observed increase
     # establishes activity at sample time; outbound packets alone do not.
     if rx and previous.last_rx_bytes is not None:

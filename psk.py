@@ -9,17 +9,11 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from errors import StorageError
-from keys import publish_private, read_private, validate_key
-
-
-def validate_psk(value: str) -> str:
-    if validate_key(value) == base64.b64encode(bytes(32)).decode():
-        raise ValueError("An all-zero key disables WireGuard PSK protection")
-    return value
+from keys import publish_private, read_private, validate_nonzero_key
 
 
 def psk_digest(value: str) -> bytes:
-    return hashlib.sha256(validate_psk(value).encode("ascii")).digest()
+    return hashlib.sha256(validate_nonzero_key(value).encode("ascii")).digest()
 
 
 def load_cipher(path: Path, *, create: bool = False, repair: bool = True) -> AESGCM:
@@ -28,7 +22,7 @@ def load_cipher(path: Path, *, create: bool = False, repair: bool = True) -> AES
         if create and not path.exists():
             key = AESGCM.generate_key(bit_length=256)
             publish_private(path, base64.b64encode(key).decode() + "\n")
-        return AESGCM(base64.b64decode(validate_psk(read_private(path, repair=repair))))
+        return AESGCM(base64.b64decode(read_private(path, repair=repair)))
     except OSError, ValueError:
         raise StorageError("PSK master key is missing or invalid") from None
 

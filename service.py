@@ -79,9 +79,7 @@ class PeerService:
         with self._mutex, self.store.lock():
             snapshot = self.snapshot(force=True)
             sampled_at, monotonic_at = time.time(), time.monotonic()
-            records = tuple(self.store.list_peers())
-            pending = self.store.pending_count()
-            usage = self.store.usage_by_peer()
+            records, pending, usage = self.store.accounting_state()
             changes = []
             reinstalled = set()
             for record in records:
@@ -93,7 +91,7 @@ class PeerService:
                     reinstalled.add(record.public_key)
                 current = observe_usage(previous, observed, sampled_at)
                 usage[record.id] = current
-                if current != previous:
+                if current is not previous:
                     changes.append(current)
             self.store.save_usage(changes, sampled_at)
             return VpnSample(
@@ -194,21 +192,20 @@ class PeerService:
         with self._mutex, self.store.lock():
             # Observe before applying anything: an unknown inventory is never empty.
             snapshot = self.snapshot(force=True)
-            pending = self.store.pending_operations()
-            desired = {
-                peer.public_key: peer
-                for peer in self.store.list_peers()
-                if peer.state != "deleting"
-            }
+            desired, pending = self.store.reconciliation_state()
             # Reconciliation can restore a peer before telemetry ever sees the
             # empty interface. Changing an existing peer in place keeps counters.
-            self.store.mark_absent(
-                [desired[key].id for key in desired.keys() - snapshot.peers.keys()]
-            )
             changes = [key for key in snapshot.peers if key not in desired]
-            changes.extend(
-                key for key, peer in desired.items() if not snapshot.matches(peer)
-            )
+            absent = []
+            transitions = []
+            for key, peer in desired.items():
+                if not snapshot.matches(peer):
+                    changes.append(key)
+                    if key not in snapshot.peers:
+                        absent.append(peer.id)
+                if peer.psk_pending:
+                    transitions.append(peer)
+            self.store.mark_absent(absent)
             # A command can fail after taking effect, or succeed without applying.
             # Verify every pending operation against the same final inventory.
             failures = {}
@@ -231,12 +228,11 @@ class PeerService:
                 else:
                     errors[operation.id] = failures.get(key, WireGuardError.code)
             storage_error = StorageError.code in failures.values()
-            for record in desired.values():
-                if record.psk_pending and snapshot.matches(record):
-                    try:
-                        self.store.confirm_psk(record)
-                    except StorageError:
-                        storage_error = True
+            verified = [peer for peer in transitions if snapshot.matches(peer)]
+            try:
+                self.store.confirm_psks(verified)
+            except StorageError:
+                storage_error = True
             self.store.finish_reconciliation(completed, errors)
             if storage_error:
                 raise StorageError("Cannot reconcile stored PSK")
@@ -249,13 +245,12 @@ class PeerService:
 
     def is_ready(self) -> bool:
         with self._mutex, self.store.lock():
-            self.store.health_check()
+            records = self.store.health_check()
             snapshot = self.snapshot(force=True)
-            records = self.store.list_peers()
             return (
-                self.store.pending_count() == 0
-                and set(snapshot.peers) == {record.public_key for record in records}
-                and all(snapshot.matches(record) for record in records)
+                records is not None
+                and len(snapshot.peers) == len(records)
+                and all(snapshot.is_applied(record) for record in records)
             )
 
     def _address(self, requested: IPv4Address | None) -> str:
@@ -306,6 +301,8 @@ class PeerService:
                 )
             # Reconcile exclusivity before allocation; failures cannot free addresses.
             server_key = self.reconcile().public_key
+            if request.public_key == server_key:
+                raise InputError("A peer cannot use the server public key")
             address = self._address(request.address)
             private_key = None
             public_key = request.public_key

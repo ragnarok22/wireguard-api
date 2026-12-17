@@ -16,7 +16,7 @@ from bootstrap import bootstrap
 from errors import ControlPlaneError
 from health import ReadinessStatus, readiness
 from metrics import Metrics, MetricsMiddleware
-from models import ErrorResponse
+from models import ErrorResponse, PeerCreate, PskActivation
 from routes import build_router
 from service import PeerService
 from settings import Settings
@@ -27,6 +27,13 @@ from version import VERSION
 from wireguard import WireGuard
 
 logger = logging.getLogger(__name__)
+
+_VALIDATION_FIELDS = {
+    "body": PeerCreate.model_fields.keys() | PskActivation.model_fields.keys(),
+    "header": {"Idempotency-Key"},
+    "path": {"peer_id", "operation_id"},
+    "query": {"limit", "after", "activity_window_seconds", "handshake_window_seconds"},
+}
 
 
 async def reconciliation_loop(service: PeerService, stop: asyncio.Event) -> None:
@@ -127,16 +134,24 @@ def create_app(
     async def validation_error(
         request: Request, exc: RequestValidationError
     ) -> JSONResponse:
-        # Validation payloads can contain submitted credentials. Publish locations,
-        # never echo values or the body, and keep the public error schema stable.
-        locations = ", ".join(
-            ".".join(map(str, error["loc"])) for error in exc.errors()
-        )
+        # Extra field names can themselves contain credentials. Only report
+        # known locations once, regardless of the number of submitted fields.
+        locations: dict[str, None] = {}
+        for error in exc.errors():
+            source, *fields = error["loc"]
+            location = source if source in _VALIDATION_FIELDS else "request"
+            if (
+                fields
+                and fields[0] in _VALIDATION_FIELDS.get(source, ())
+                and error["type"] != "extra_forbidden"
+            ):
+                location = f"{source}.{fields[0]}"
+            locations[location] = None
         return JSONResponse(
             status_code=422,
             content={
                 "code": "invalid_input",
-                "detail": f"Invalid request: {locations}",
+                "detail": f"Invalid request: {', '.join(locations)}",
             },
         )
 

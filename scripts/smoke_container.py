@@ -11,54 +11,6 @@ if __package__:
 else:
     import smoke_helpers
 
-SERVER_KEY_CHECK = """
-import os
-import stat
-from pathlib import Path
-
-path = Path('/config/server_private.key')
-info = path.lstat()
-assert stat.S_ISREG(info.st_mode), 'Key must be a regular file'
-assert stat.S_IMODE(info.st_mode) == 0o600, 'Key permissions must be 0600'
-assert info.st_uid == os.geteuid(), 'Key owner differs from bootstrap owner'
-assert info.st_gid == os.getegid(), 'Key group differs from bootstrap group'
-assert not list(Path('/config').glob('.bootstrap-*')), 'Leaked publication file'
-assert not Path('/tmp/server.key').exists(), 'Leaked legacy temporary key'
-"""
-
-TARGET_SCRIPT = """
-import socket
-import socketserver
-import struct
-import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
-
-class DNSHandler(socketserver.BaseRequestHandler):
-    def handle(self):
-        query, connection = self.request
-        name = b'\\x06egress\\x05smoke\\x04test\\x00'
-        question = query[12:12 + len(name) + 4]
-        if question[:-4] != name or question[-2:] != b'\\x00\\x01':
-            return
-        address = socket.inet_aton(socket.gethostbyname(socket.gethostname()))
-        is_ipv4 = question[-4:-2] == b'\\x00\\x01'
-        header = query[:2] + struct.pack('!HHHHH', 0x8180, 1, int(is_ipv4), 0, 0)
-        answer = b'\\xc0\\x0c' + struct.pack('!HHIH', 1, 1, 0, 4) + address
-        if not is_ipv4:
-            answer = b''
-        connection.sendto(header + question + answer, self.client_address)
-
-class HTTPHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200)
-        self.end_headers()
-        self.wfile.write(self.client_address[0].encode())
-
-dns = socketserver.UDPServer(('0.0.0.0', 53), DNSHandler)
-threading.Thread(target=dns.serve_forever, daemon=True).start()
-HTTPServer(('0.0.0.0', 8080), HTTPHandler).serve_forever()
-"""
-
 TRAFFIC_SCRIPT = """
 import json
 import os
@@ -99,34 +51,7 @@ def smoke_test(image: str) -> None:
         body: dict | None = None,
         auth: str | None = token,
     ) -> tuple[int, str]:
-        args = [
-            "exec",
-            name,
-            "curl",
-            "--silent",
-            "--show-error",
-            "--max-time",
-            "3",
-            "--write-out",
-            "\n%{http_code}",
-            "--request",
-            method,
-        ]
-        if auth is not None:
-            args.extend(["--header", f"X-API-Token: {auth}"])
-        if body is not None:
-            args.extend(
-                [
-                    "--header",
-                    f"Idempotency-Key: {uuid.uuid4().hex}",
-                    "--header",
-                    "Content-Type: application/json",
-                    "--data",
-                    json.dumps(body),
-                ]
-            )
-        content, status = command(*args, f"http://127.0.0.1:8008{path}").rsplit("\n", 1)
-        return int(status), content
+        return smoke.api_request(name, path, method, body, token=auth)
 
     def wait_ready() -> None:
         wait_for(lambda: request("/readyz", auth=None)[0] == 200, "readiness")
@@ -138,7 +63,7 @@ def smoke_test(image: str) -> None:
             == product_version
         )
         command("exec", name, "wg", "show", "wgtest")
-        command("exec", name, "python", "-c", SERVER_KEY_CHECK)
+        smoke.check_server_key(name)
 
     def peer_keys() -> set[str]:
         return set(command("exec", name, "wg", "show", "wgtest", "peers").splitlines())
@@ -152,14 +77,6 @@ def smoke_test(image: str) -> None:
             lambda: result["peer"]["public_key"] in peer_keys(), "peer application"
         )
         return result
-
-    def container_ip(container: str, attached_network: str = network) -> str:
-        return command(
-            "inspect",
-            container,
-            "--format",
-            f'{{{{(index .NetworkSettings.Networks "{attached_network}").IPAddress}}}}',
-        )
 
     def start_server() -> None:
         command(
@@ -213,9 +130,7 @@ def smoke_test(image: str) -> None:
         wait_ready()
 
     try:
-        platform = command(
-            "image", "inspect", image, "--format", "{{.Os}}/{{.Architecture}}"
-        )
+        platform = smoke.image_platform(image)
         product_version = command(
             "run",
             "--rm",
@@ -249,24 +164,7 @@ def smoke_test(image: str) -> None:
         command("volume", "create", volume)
         command("network", "create", network)
         command("network", "create", egress_network)
-        # Controlled DNS/HTTP egress is reachable from the server's eth0 only.
-        command(
-            "run",
-            "--detach",
-            "--name",
-            target,
-            "--platform",
-            platform,
-            "--network",
-            egress_network,
-            "--entrypoint",
-            "python",
-            image,
-            "-u",
-            "-c",
-            TARGET_SCRIPT,
-        )
-        target_ip = container_ip(target, egress_network)
+        target_ip = smoke.start_target(image, platform, target, egress_network)
         start_server()
         command(
             "exec",
@@ -417,43 +315,11 @@ def smoke_test(image: str) -> None:
         assert stats["pool"]["reserved"] == 2
         assert stats["pending_operations"] == 0
 
-        # Helpers use the tested image but bypass /init/bootstrap.
-        command(
-            "run",
-            "--detach",
-            "--name",
-            client,
-            "--platform",
-            platform,
-            "--network",
-            network,
-            "--cap-add",
-            "NET_ADMIN",
-            "--sysctl",
-            "net.ipv4.conf.all.src_valid_mark=1",
-            "--entrypoint",
-            "sleep",
-            image,
-            "infinity",
-        )
-        # Register Docker's resolver before wg-quick takes DNS ownership.
-        docker_resolver = command("exec", client, "cat", "/etc/resolv.conf")
-        command("exec", client, "resolvconf", "-u")
-        command(
-            "exec", "-i", client, "resolvconf", "-a", "eth0", input_text=docker_resolver
-        )
+        smoke.start_client(image, platform, client, network)
 
         def configure_client() -> None:
             # Apply the exact API response, including address, DNS and full routing.
-            command(
-                "exec",
-                "-i",
-                client,
-                "sh",
-                "-c",
-                "umask 077; cat > /tmp/wgc.conf",
-                input_text=generated["client_config"],
-            )
+            smoke.write_config(client, generated["client_config"])
             try:
                 command(
                     "exec",
@@ -475,27 +341,12 @@ def smoke_test(image: str) -> None:
             assert f"nameserver {target_ip}" in resolver, "API DNS was not applied"
 
         configure_client()
-        server_ip = container_ip(name, egress_network)
+        server_ip = smoke.ip(name, egress_network)
         # Require bootstrap's scoped FORWARD rules to permit both directions.
         command("exec", name, "iptables", "-P", "FORWARD", "DROP")
 
-        def http_source(container: str, host: str) -> str:
-            return command(
-                "exec",
-                container,
-                "curl",
-                "--noproxy",
-                "*",
-                "--fail",
-                "--silent",
-                "--show-error",
-                "--max-time",
-                "3",
-                f"http://{host}:8080/",
-            )
-
         def nat_traffic() -> bool:
-            return http_source(client, target_ip) == server_ip
+            return smoke.http_source(client, target_ip) == server_ip
 
         def dns_traffic() -> bool:
             resolved = command(
@@ -507,7 +358,7 @@ def smoke_test(image: str) -> None:
             )
             return (
                 resolved == target_ip
-                and http_source(client, "egress.smoke.test") == server_ip
+                and smoke.http_source(client, "egress.smoke.test") == server_ip
             )
 
         wait_for(nat_traffic, "tunnel HTTP traffic and subnet-scoped NAT", 30)
@@ -569,11 +420,7 @@ def smoke_test(image: str) -> None:
             )
 
         wait_for(traffic_rates_ready, "measured tunnel traffic rates", 15)
-        handshakes = command("exec", name, "wg", "show", "wgtest", "latest-handshakes")
-        assert any(
-            line.split()[0] == public_key and int(line.split()[1]) > 0
-            for line in handshakes.splitlines()
-        )
+        assert smoke.has_handshake(name, "wgtest", public_key)
         command("exec", client, "ping", "-c", "1", "-W", "3", "10.77.0.1")
 
         assert request(external_path, "DELETE")[0] in (202, 204)
@@ -586,7 +433,7 @@ def smoke_test(image: str) -> None:
         # Recreate, rather than merely restarting: namespace disappears, volume stays.
         command("rm", "--force", name)
         start_server()
-        server_ip = container_ip(name, egress_network)
+        server_ip = smoke.ip(name, egress_network)
         assert json.loads(request("/v1/server")[1])["public_key"] == server_key
         status, content = request("/v1/peers")
         restored = json.loads(content)["items"]
@@ -648,7 +495,9 @@ def smoke_test(image: str) -> None:
             "Revoked client regained HTTP access"
         )
         assert "dev wgc" in command("exec", client, "ip", "route", "get", target_ip)
-        assert http_source(name, target_ip) == server_ip, "HTTP target must remain live"
+        assert smoke.http_source(name, target_ip) == server_ip, (
+            "HTTP target must remain live"
+        )
         print(
             "API, limited-container resources, VPN rates, persistent peer usage, "
             "PSK migration, PSK client config, MTU, TCP MSS, handshake, DNS, "

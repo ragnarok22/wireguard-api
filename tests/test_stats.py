@@ -155,6 +155,7 @@ def test_service_sample_observes_unmanaged_peers_without_persisting_usage(
     result = http_node.stats_sample()
     assert public_key(10) in result.snapshot.peers
     assert result.records == () and result.pending_operations == 0
-    assert result.usage == http_node.store.usage_by_peer() == {}
+    _, _, usage = http_node.store.accounting_state()
+    assert result.usage == usage == {}
     assert http_kernel.events == []
     assert result.sampled_at > 0 and result.monotonic_at > 0

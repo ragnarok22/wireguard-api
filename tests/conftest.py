@@ -10,16 +10,22 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from httpx2 import Response
 from pydantic import SecretStr
 
+from cgroups import CgroupReader, CpuReading, MemoryReading, Resources
 from errors import WireGuardError
 from keys import publish_private
+from models import PeerCreate
 from psk import psk_digest
 from service import PeerService
 from settings import Settings
 from storage import Store
 from wireguard import PeerStats, Snapshot, WireGuard
 
+AUTH = {"X-API-Token": "test-secret"}
+GENERATED = PeerCreate(key_mode="generated")
+PLAIN = PeerCreate(key_mode="generated", use_psk=False)
 
-def public_key(number: int) -> str:
+
+def public_key(number: int = 1) -> str:
     return base64.b64encode(number.to_bytes(32, "big")).decode("ascii")
 
 
@@ -97,26 +103,49 @@ class FakeWireGuard(WireGuard):
             self.psks.pop(public_key, None)
 
 
+class ResourceReader(CgroupReader):
+    def __init__(self) -> None:
+        self.resources = Resources(
+            "cgroup_v2", CpuReading("group", 2, 0.5), MemoryReading(64, 256, 256)
+        )
+
+    def read(self) -> Resources:
+        return self.resources
+
+
 @pytest.fixture
 def http_kernel() -> FakeWireGuard:
     return FakeWireGuard()
 
 
-@pytest.fixture
-def http_node(tmp_path: Path, http_kernel: FakeWireGuard) -> PeerService:
-    settings = Settings(
-        api_token=SecretStr("test-secret"),
+def node_settings(tmp_path: Path) -> Settings:
+    return Settings(
+        api_token=SecretStr(AUTH["X-API-Token"]),
         server_endpoint="node.example.org",
         data_dir=tmp_path,
-        snapshot_ttl=0,
     )
-    node = PeerService(
-        settings,
-        Store(tmp_path / "peers.sqlite3", "wg0", str(settings.server_address)),
-        http_kernel,
+
+
+def start_node(settings: Settings, backend: WireGuard) -> PeerService:
+    store = Store(
+        settings.data_dir / "peers.sqlite3",
+        settings.interface,
+        str(settings.server_address),
     )
+    node = PeerService(settings, store, backend)
     node.initialize()
     return node
+
+
+@pytest.fixture
+def http_node(tmp_path: Path, http_kernel: FakeWireGuard) -> PeerService:
+    settings = node_settings(tmp_path).model_copy(update={"snapshot_ttl": 0})
+    return start_node(settings, http_kernel)
+
+
+def restart(node: PeerService, **overrides: object) -> PeerService:
+    """Reopen the same inventory against the existing simulated interface."""
+    return start_node(node.settings.model_copy(update=overrides), node.backend)
 
 
 @pytest.fixture

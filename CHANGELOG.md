@@ -19,10 +19,25 @@ All notable changes to this project will be documented in this file.
   - Idempotency: `idempotency_key_mismatch`, `idempotency_peer_revoked`.
   - PSK changes: `peer_not_active`, `psk_already_prepared`, `psk_already_enabled`,
     `psk_change_pending`, `psk_preparation_mismatch`.
-- Reconciliation reads required PSKs in batches and commits verified peer
-  operations together to reduce SQLite and master key access.
+- Reconciliation batches PSK reads, PSK confirmations and verified peer
+  operations. Steady-state reconciliation, idle traffic sampling and readiness
+  each use one SQLite connection and avoid writes.
+- Startup and backup verification validate the schema, peer allocations,
+  pending operations, PSK transitions and persisted traffic counters.
 
 ### Fixed
+- Management routes authenticate before parsing JSON. Validation errors omit
+  unrecognized field names that could contain secrets.
+- Peer creation rejects all-zero public keys and the server's own key.
+  Legacy import rejects symlinks and special files, and interface names
+  exclude `.` and `..`.
+- Backup staging files are private from creation. Creation and verification
+  enforce the same file limits and reject unexpected changes in file length.
+- Readiness detects a missing initialization marker. Storage locks reject
+  nonregular files and files replaced during acquisition.
+- Telemetry drops out-of-range kernel counters and avoids retaining request
+  tracebacks across sampling failures. Lifetime byte totals can still exceed
+  64 bits.
 - A missing or substituted server key now blocks container startup on an
   initialized node, including when the WireGuard interface is recreated.
 - Verified PSK activations and removals complete independently of unrelated

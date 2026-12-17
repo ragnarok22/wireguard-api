@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import fcntl
 import os
+import stat
 import threading
 import time
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from errors import StorageError
@@ -39,44 +40,49 @@ class StorageLock:
         self.path = path
         self.timeout = timeout
         self._thread_lock = threading.RLock()
-        self._depth = 0
+        self._held = False
+
+    def _lock_file(self, fd: int, deadline: float, *, read_only: bool) -> None:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise StorageError("Invalid storage lock file")
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise StorageError("Storage lock timed out") from None
+                time.sleep(min(0.01, remaining))
+        if not os.path.samestat(info, self.path.stat(follow_symlinks=False)):
+            raise StorageError("Storage lock changed during acquisition")
+        if not read_only and stat.S_IMODE(info.st_mode) != 0o600:
+            os.fchmod(fd, 0o600)
 
     @contextmanager
     def acquire(self, *, read_only: bool = False) -> Generator[None]:
         """Keep the flock inode stable; closing the descriptor releases the lock."""
         deadline = time.monotonic() + self.timeout
-        if not self._thread_lock.acquire(timeout=self.timeout):
-            raise StorageError("Storage lock timed out")
-        try:
-            if self._depth:
-                self._depth += 1
-                try:
-                    yield
-                finally:
-                    self._depth -= 1
+        with ExitStack() as cleanup:
+            if not self._thread_lock.acquire(timeout=self.timeout):
+                raise StorageError("Storage lock timed out")
+            cleanup.callback(self._thread_lock.release)
+            if self._held:
+                # The RLock guarantees this is the same owning thread.
+                yield
                 return
             try:
                 flags = os.O_RDONLY if read_only else os.O_RDWR | os.O_CREAT
                 if not read_only:
                     self.path.parent.mkdir(parents=True, exist_ok=True)
                 fd = os.open(self.path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-                with os.fdopen(fd, "rb") as lock_file:
-                    if not read_only:
-                        os.fchmod(lock_file.fileno(), 0o600)
-                    while True:
-                        try:
-                            fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                            break
-                        except BlockingIOError:
-                            if time.monotonic() >= deadline:
-                                raise StorageError("Storage lock timed out") from None
-                            time.sleep(min(0.01, max(0, deadline - time.monotonic())))
-                    self._depth = 1
-                    try:
-                        yield
-                    finally:
-                        self._depth = 0
+                cleanup.callback(os.close, fd)
+                self._lock_file(fd, deadline, read_only=read_only)
             except OSError as exc:
                 raise StorageError("Storage lock unavailable") from exc
-        finally:
-            self._thread_lock.release()
+            self._held = True
+            try:
+                yield
+            finally:
+                self._held = False

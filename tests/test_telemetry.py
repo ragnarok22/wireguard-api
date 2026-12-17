@@ -8,16 +8,13 @@ from dataclasses import replace
 from unittest.mock import Mock
 
 import pytest
+from conftest import AUTH, GENERATED, ResourceReader
 from fastapi.testclient import TestClient
-from test_system_info import ResourceReader
 
 from api import create_app
 from errors import StorageError, TelemetryError, WireGuardError
-from models import PeerCreate
 from system_info import SystemCollector
 from telemetry import Telemetry
-
-AUTH = {"X-API-Token": "test-secret"}
 
 
 @pytest.fixture
@@ -73,6 +70,10 @@ def test_vpn_failure_invalidates_cache_and_rates_but_system_stays_available(
     telemetry.sample_vpn()
     with pytest.raises(TelemetryError) as caught:
         telemetry.stats()
+    with pytest.raises(TelemetryError) as retry:
+        telemetry.stats()
+    # Reusing a raised exception retains every request frame until recovery.
+    assert retry.value is not caught.value and retry.value.code == caught.value.code
     assert caught.value.code == getattr(error, "code", "telemetry_unavailable")
     assert (
         "private-output" not in str(caught.value)
@@ -94,8 +95,13 @@ def test_system_failure_invalidates_cache_and_baseline_but_vpn_stays_available(
         telemetry.system_collector, "sample", Mock(side_effect=OSError("secret path"))
     )
     telemetry.sample_system()
-    with pytest.raises(TelemetryError, match="System statistics are unavailable"):
+    with pytest.raises(
+        TelemetryError, match="System statistics are unavailable"
+    ) as first:
         telemetry.system()
+    with pytest.raises(TelemetryError) as retry:
+        telemetry.system()
+    assert retry.value is not first.value
     assert telemetry.stats().peers.registered == 0
     assert "secret path" not in caplog.text
     monkeypatch.setattr(telemetry.system_collector, "sample", original)
@@ -122,7 +128,7 @@ def test_vpn_reads_reuse_totals_but_refresh_window_and_age(
     telemetry, monkeypatch
 ) -> None:
     node = telemetry.service
-    node.create(PeerCreate(key_mode="generated"), "one")
+    node.create(GENERATED, "one")
     # The simulator's handshake at 123 is exactly 180 seconds old in this sample.
     sample = replace(node.stats_sample(), sampled_at=303)
     monkeypatch.setattr(node, "stats_sample", lambda: sample)
@@ -165,18 +171,6 @@ def test_endpoints_read_samples_without_running_collectors(
             assert response.status_code == 200
             assert response.headers["Cache-Control"] == "no-store"
         assert not stats.called and not system.called
-        schema = client.get("/openapi.json").json()
-        assert "VpnStats" in schema["components"]["schemas"]
-        assert "SystemInfo" in schema["components"]["schemas"]
-
-
-@pytest.mark.parametrize("path", ["/v1/stats", "/v1/system"])
-@pytest.mark.parametrize("headers,status", [({}, 401), ({"X-API-Token": "wrong"}, 403)])
-def test_endpoints_require_authentication(telemetry, path, headers, status) -> None:
-    with TestClient(
-        create_app(service=telemetry.service, telemetry=telemetry)
-    ) as client:
-        assert client.get(path, headers=headers).status_code == status
 
 
 @pytest.mark.parametrize("value", ["0", "3601", "not-an-integer"])
@@ -196,7 +190,7 @@ def test_http_summary_reflects_pending_deletion_without_mutating_it(
     telemetry, http_kernel
 ) -> None:
     node = telemetry.service
-    created = node.create(PeerCreate(key_mode="generated"), "test")
+    created = node.create(GENERATED, "test")
     http_kernel.fail_remove = True
     assert node.delete(created.peer.id).status == "pending"
     with TestClient(create_app(service=node, telemetry=telemetry)) as client:

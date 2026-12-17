@@ -6,27 +6,13 @@ from contextlib import closing
 from uuid import uuid4
 
 import pytest
-from conftest import assert_error, public_key
+from conftest import AUTH, GENERATED, PLAIN, assert_error, public_key, restart
 from fastapi.testclient import TestClient
 
 from api import create_app
 from errors import ConflictError, StorageError, WireGuardError
 from models import PeerCreate
-from service import PeerService
 from stats import aggregate, sample_rates
-from storage import Store
-
-AUTH = {"X-API-Token": "test-secret"}
-GENERATED = PeerCreate(key_mode="generated")
-PLAIN = PeerCreate(key_mode="generated", use_psk=False)
-
-
-def restart(node, **overrides):
-    settings = node.settings.model_copy(update=overrides)
-    store = Store(node.store.path, settings.interface, str(settings.server_address))
-    restarted = PeerService(settings, store, node.backend)
-    restarted.initialize()
-    return restarted
 
 
 def test_sqlite_v1_upgrade_preserves_plain_pending_peer_and_original_retry(
@@ -231,7 +217,8 @@ def test_verified_psk_change_survives_an_unreadable_key_on_another_peer(
     assert store.pending_count() == 1 and not http_node.is_ready()
 
 
-def test_unconfirmed_psk_does_not_block_other_verified_changes(http_node):
+@pytest.mark.parametrize("failure", ["IGNORE", "ABORT, 'cannot update'"])
+def test_unconfirmed_psk_does_not_block_other_verified_changes(http_node, failure):
     for key in ("first", "other"):
         http_node.create(PLAIN, key)
     first, other = http_node.store.list_peers()
@@ -240,14 +227,31 @@ def test_unconfirmed_psk_does_not_block_other_verified_changes(http_node):
         http_node.store.request_psk(peer.id, preparation.preparation_id)
     with closing(sqlite3.connect(http_node.store.path)) as db, db:
         db.execute(
-            """CREATE TRIGGER ignore_first BEFORE UPDATE OF status ON peer_psks
+            f"""CREATE TRIGGER ignore_first BEFORE UPDATE OF status ON peer_psks
                WHEN OLD.peer_id = (SELECT min(peer_id) FROM peer_psks)
-               BEGIN SELECT RAISE(IGNORE); END"""
+               BEGIN SELECT RAISE({failure}); END"""
         )
     with pytest.raises(StorageError):
         http_node.reconcile()
     assert not http_node.get(first.id).applied and http_node.get(other.id).applied
     assert http_node.store.pending_count() == 1 and not http_node.is_ready()
+
+
+def test_rolled_back_psk_batch_never_continues_in_autocommit(http_node):
+    peers = [http_node.create(GENERATED, name).peer for name in ("first", "other")]
+    changes = [http_node.store.request_psk(peer.id, None) for peer in peers]
+    with closing(sqlite3.connect(http_node.store.path)) as db:
+        db.execute(
+            f"""CREATE TRIGGER fail_first BEFORE DELETE ON peer_psks
+               WHEN OLD.peer_id = '{changes[0].id}'
+               BEGIN SELECT RAISE(ROLLBACK, 'cannot delete'); END"""
+        )
+        with pytest.raises(StorageError):
+            http_node.store.confirm_psks(changes)
+        assert http_node.store.pending_count() == 2
+        db.execute("DROP TRIGGER fail_first")
+    http_node.reconcile()
+    assert http_node.is_ready()
 
 
 @pytest.mark.parametrize("missing", [True, False])

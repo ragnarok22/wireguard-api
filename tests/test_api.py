@@ -11,10 +11,10 @@ from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
-from conftest import FakeWireGuard, assert_error, public_key
+from conftest import AUTH, FakeWireGuard, assert_error, node_settings, public_key
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from pydantic import SecretStr
+from httpx2 import Response
 
 import api
 from errors import StorageError, WireGuardError
@@ -24,8 +24,13 @@ from settings import Settings
 from version import VERSION
 from wireguard import PeerStats, Snapshot, WireGuard
 
-AUTH = {"X-API-Token": "test-secret"}
 CREATE_HEADERS = AUTH | {"Idempotency-Key": "request-1"}
+
+
+def post_generated(client: TestClient) -> Response:
+    return client.post(
+        "/v1/peers", headers=CREATE_HEADERS, json={"key_mode": "generated"}
+    )
 
 
 @pytest.fixture
@@ -45,6 +50,7 @@ def client(app: FastAPI) -> Iterator[TestClient]:
         ("GET", "/v1/peers"),
         ("POST", "/v1/peers"),
         ("GET", f"/v1/peers/{uuid4()}"),
+        ("GET", f"/v1/peers/{uuid4()}/stats"),
         ("DELETE", f"/v1/peers/{uuid4()}"),
         ("GET", f"/v1/peers/{uuid4()}/config-template"),
         ("POST", f"/v1/peers/{uuid4()}/psk/prepare"),
@@ -52,6 +58,8 @@ def client(app: FastAPI) -> Iterator[TestClient]:
         ("DELETE", f"/v1/peers/{uuid4()}/psk"),
         ("GET", f"/v1/operations/{uuid4()}"),
         ("GET", "/v1/server"),
+        ("GET", "/v1/stats"),
+        ("GET", "/v1/system"),
     ],
 )
 @pytest.mark.parametrize("headers,status", [({}, 401), ({"X-API-Token": "wrong"}, 403)])
@@ -76,6 +84,9 @@ def test_management_requires_token_without_mutation(
         {"key_mode": "generated", "public_key": public_key(10)},
         {"key_mode": "external", "public_key": 123},
         {"key_mode": "external", "public_key": "submitted-secret"},
+        {"key_mode": "external", "public_key": public_key(0)},
+        {"key_mode": "external", "public_key": public_key(1)},
+        {"key_mode": "generated", "submitted-secret": "unexpected"},
         {"key_mode": "generated", "allowed_ips": ["10.13.13.2/32"]},
         {"key_mode": "generated", "address": "10.13.13.1"},
         {"key_mode": "generated", "address": "10.13.13.255"},
@@ -99,6 +110,62 @@ def test_invalid_payload_never_generates_or_mutates(
     assert "test-secret" not in response.text
     assert http_kernel.generated == 0 and http_kernel.events == []
     assert http_node.store.list_peers() == []
+    assert http_node.store.find_request("request-1") is None
+    assert http_kernel.generated_psks == 0
+
+
+@pytest.mark.parametrize(
+    "method,route", [("POST", "/v1/peers"), ("PUT", "/v1/peers/{peer_id}/psk")]
+)
+@pytest.mark.parametrize("headers,status", [({}, 401), ({"X-API-Token": "bad"}, 403)])
+def test_authentication_precedes_json_parsing(
+    client: TestClient,
+    method: str,
+    route: str,
+    headers: dict[str, str],
+    status: int,
+) -> None:
+    response = client.request(
+        method,
+        route.format(peer_id=uuid4()),
+        headers={**headers, "Content-Type": "application/json"},
+        content=b'{"key_mode":',
+    )
+    assert_error(response, status, "http_error")
+    assert (
+        f'wireguard_api_requests_total{{endpoint="{route}",'
+        f'method="{method}",status_code="{status}"}} 1.0' in client.get("/metrics").text
+    )
+
+
+def test_authentication_only_runs_for_matched_operations(client: TestClient) -> None:
+    assert_error(client.get("/v1/unknown"), 404, "http_error")
+    response = client.post("/v1/server")
+    assert_error(response, 405, "http_error")
+    assert response.headers["Allow"] == "GET"
+
+
+def test_validation_reports_only_known_locations_once(client: TestClient) -> None:
+    response = client.post(
+        "/v1/peers",
+        headers=AUTH,
+        json={
+            "key_mode": "invalid",
+            "preparation_id": "unexpected",
+            **{f"submitted-secret-{i}": "value" for i in range(100)},
+        },
+    )
+    assert_error(response, 422, "invalid_input")
+    assert response.json()["detail"] == (
+        "Invalid request: header.Idempotency-Key, body.key_mode, body"
+    )
+    malformed = client.post(
+        "/v1/peers",
+        headers={**CREATE_HEADERS, "Content-Type": "application/json"},
+        content=b'{"submitted-secret":',
+    )
+    assert_error(malformed, 422, "invalid_input")
+    assert malformed.json()["detail"] == "Invalid request: body"
 
 
 @pytest.mark.parametrize("query", ["format=config", "format=json", "unknown=secret"])
@@ -155,9 +222,7 @@ def test_generated_creation_defaults_replay_and_one_time_credentials(
     http_node: PeerService,
     http_kernel: FakeWireGuard,
 ) -> None:
-    created = client.post(
-        "/v1/peers", headers=CREATE_HEADERS, json={"key_mode": "generated"}
-    )
+    created = post_generated(client)
     assert created.status_code == 201
     body = created.json()
     assert set(body) == {
@@ -189,9 +254,7 @@ def test_generated_creation_defaults_replay_and_one_time_credentials(
     assert created.headers["Cache-Control"] == "no-store"
     assert created.headers["Location"] == f"/v1/peers/{peer['id']}"
     events = list(http_kernel.events)
-    replay = client.post(
-        "/v1/peers", headers=CREATE_HEADERS, json={"key_mode": "generated"}
-    )
+    replay = post_generated(client)
     assert replay.status_code == 200
     assert replay.headers["Cache-Control"] == "no-store"
     assert replay.json() == body | {
@@ -258,9 +321,7 @@ def test_created_response_reuses_verified_observation(
         return observed
 
     monkeypatch.setattr(http_kernel, "snapshot", observe_once_after_add)
-    response = client.post(
-        "/v1/peers", headers=CREATE_HEADERS, json={"key_mode": "generated"}
-    )
+    response = post_generated(client)
     assert response.status_code == 201
     body = response.json()
     assert body["operation"]["status"] == "complete"
@@ -336,9 +397,7 @@ def test_pending_creation_replay_and_recovery(
     http_kernel: FakeWireGuard,
 ) -> None:
     http_kernel.fail_add = True
-    response = client.post(
-        "/v1/peers", headers=CREATE_HEADERS, json={"key_mode": "generated"}
-    )
+    response = post_generated(client)
     assert response.status_code == 202
     assert response.headers["Retry-After"] == "5"
     assert response.headers["Cache-Control"] == "no-store"
@@ -352,9 +411,7 @@ def test_pending_creation_replay_and_recovery(
         409,
         "peer_not_active",
     )
-    replay = client.post(
-        "/v1/peers", headers=CREATE_HEADERS, json={"key_mode": "generated"}
-    )
+    replay = post_generated(client)
     assert replay.status_code == 202
     assert replay.json()["replayed"] is True
     assert (
@@ -375,9 +432,7 @@ def test_pending_delete_operation_location_and_recovery(
     http_node: PeerService,
     http_kernel: FakeWireGuard,
 ) -> None:
-    created = client.post(
-        "/v1/peers", headers=CREATE_HEADERS, json={"key_mode": "generated"}
-    )
+    created = post_generated(client)
     location = created.headers["Location"]
     http_kernel.fail_remove = True
     response = client.delete(location, headers=AUTH)
@@ -393,9 +448,7 @@ def test_pending_delete_operation_location_and_recovery(
     assert "Private subprocess" not in response.text
     assert client.get(location, headers=AUTH).json()["state"] == "deleting"
     assert client.delete(location, headers=AUTH).json()["id"] == response.json()["id"]
-    replay = client.post(
-        "/v1/peers", headers=CREATE_HEADERS, json={"key_mode": "generated"}
-    )
+    replay = post_generated(client)
     assert_error(replay, 409, "idempotency_peer_revoked")
     http_kernel.fail_remove = False
     http_node.reconcile()
@@ -404,9 +457,7 @@ def test_pending_delete_operation_location_and_recovery(
         == "complete"
     )
     assert_error(client.get(location, headers=AUTH), 404, "not_found")
-    replay = client.post(
-        "/v1/peers", headers=CREATE_HEADERS, json={"key_mode": "generated"}
-    )
+    replay = post_generated(client)
     assert_error(replay, 409, "idempotency_peer_revoked")
 
 
@@ -490,7 +541,7 @@ def test_metrics_distinguish_observed_zero_from_failed_observation(
     )
     assert "wireguard_available 1.0\n" in response.text
     assert "wireguard_peers_total 0.0\n" in response.text
-    client.post("/v1/peers", headers=CREATE_HEADERS, json={"key_mode": "generated"})
+    post_generated(client)
     observed = client.get("/metrics").text
     assert "wireguard_peers_total 1.0\n" in observed
     assert (
@@ -547,6 +598,8 @@ def test_openapi_exact_response_models_and_error_schema(app: FastAPI) -> None:
         ("/v1/peers/{peer_id}/psk", "delete"): {"200": "PeerView", "202": "PeerView"},
         ("/v1/operations/{operation_id}", "get"): {"200": "OperationRecord"},
         ("/v1/server", "get"): {"200": "ServerView"},
+        ("/v1/stats", "get"): {"200": "VpnStats"},
+        ("/v1/system", "get"): {"200": "SystemInfo"},
         ("/readyz", "get"): {"200": "ReadinessStatus", "503": "ReadinessStatus"},
         ("/metrics", "get"): {"503": "ErrorResponse"},
     }
@@ -563,6 +616,18 @@ def test_openapi_exact_response_models_and_error_schema(app: FastAPI) -> None:
                     "schema"
                 ] == {"$ref": "#/components/schemas/ErrorResponse"}
     assert "content" not in paths["/v1/peers/{peer_id}"]["delete"]["responses"]["204"]
+    peer = schema["components"]["schemas"]["PeerView"]["properties"]
+    assert peer["state"]["enum"] == ["pending", "active", "deleting"]
+    assert set(peer) == {
+        "id",
+        "public_key",
+        "address",
+        "state",
+        "created_at",
+        "applied",
+        "psk_enabled",
+        "observation",
+    }
     assert schema["components"]["schemas"]["ErrorResponse"]["properties"] == {
         "code": {"type": "string", "title": "Code"},
         "detail": {"type": "string", "title": "Detail"},
@@ -668,11 +733,7 @@ def test_incomplete_restore_cannot_reactivate_revoked_legacy_peer(
     http_kernel: FakeWireGuard,
     missing: bool,
 ) -> None:
-    settings = Settings(
-        api_token=SecretStr("test-secret"),
-        server_endpoint="node.example.org",
-        data_dir=tmp_path,
-    )
+    settings = node_settings(tmp_path)
     monkeypatch.setattr(api, "WireGuard", Mock(return_value=http_kernel))
     legacy = tmp_path / "peers.json"
     revoked = public_key(9)
@@ -683,9 +744,7 @@ def test_incomplete_restore_cannot_reactivate_revoked_legacy_peer(
         assert peer["public_key"] == revoked and peer["applied"]
         path = f"/v1/peers/{peer['id']}"
         assert client.delete(path, headers=AUTH).status_code == 204
-        response = client.post(
-            "/v1/peers", headers=CREATE_HEADERS, json={"key_mode": "generated"}
-        )
+        response = post_generated(client)
         assert response.status_code == 201
         replacement = response.json()["peer"]
 
@@ -858,9 +917,7 @@ def test_blocking_lifecycle_and_http_service_calls_run_in_workers(
 
     with TestClient(app) as client:
         event_thread = client.get("/execution-thread").json()["id"]
-        created = client.post(
-            "/v1/peers", headers=CREATE_HEADERS, json={"key_mode": "generated"}
-        )
+        created = post_generated(client)
         assert created.status_code == 201
         location = created.headers["Location"]
         for path in (

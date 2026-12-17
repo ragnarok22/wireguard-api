@@ -465,28 +465,19 @@ def test_spawn_and_timeout_errors_never_expose_output(setup, monkeypatch, failur
     assert error.value.__cause__ is None
 
 
-@pytest.mark.parametrize("response", ["not-json", "null", "{}", "[null]"])
-def test_malformed_command_json_fails_closed(setup, monkeypatch, response):
+@pytest.mark.parametrize(
+    "query,response",
+    [
+        *(("-details", value) for value in ("not-json", "null", "{}", "[null]")),
+        *(("address", value) for value in ("[]", "[{}]", '[{"addr_info": null}]')),
+    ],
+)
+def test_malformed_command_json_fails_closed(setup, monkeypatch, query, response):
     settings, host = setup
 
     def run(command, **kwargs):
-        if command[:3] == ["ip", "-j", "-details"]:
+        if command[:3] == ["ip", "-j", query]:
             return subprocess.CompletedProcess(command, 0, stdout=response)
-        return host.run(command, **kwargs)
-
-    monkeypatch.setattr(subprocess, "run", run)
-    with pytest.raises(ControlPlaneError):
-        bootstrap(settings)
-    assert not host.rules
-
-
-@pytest.mark.parametrize("response", [[], [{}], [{"addr_info": None}]])
-def test_malformed_address_query_fails_closed(setup, monkeypatch, response):
-    settings, host = setup
-
-    def run(command, **kwargs):
-        if command[:4] == ["ip", "-j", "address", "show"]:
-            return subprocess.CompletedProcess(command, 0, stdout=json.dumps(response))
         return host.run(command, **kwargs)
 
     monkeypatch.setattr(subprocess, "run", run)

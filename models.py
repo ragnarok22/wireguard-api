@@ -14,8 +14,8 @@ from pydantic import (
     model_validator,
 )
 
-from keys import validate_key
-from storage import OperationRecord
+from keys import validate_nonzero_key
+from storage import OperationRecord, PeerState
 from wireguard import PeerStats
 
 
@@ -39,7 +39,7 @@ class PeerCreate(BaseModel):
     @field_validator("public_key")
     @classmethod
     def valid_key(cls, value: str | None) -> str | None:
-        return None if value is None else validate_key(value)
+        return None if value is None else validate_nonzero_key(value)
 
     @model_validator(mode="after")
     def valid_mode(self) -> Self:
@@ -52,7 +52,7 @@ class PeerView(BaseModel):
     id: str
     public_key: str
     address: str
-    state: Literal["pending", "active", "deleting"]
+    state: PeerState
     created_at: float
     applied: bool
     psk_enabled: bool

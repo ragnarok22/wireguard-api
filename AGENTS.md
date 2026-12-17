@@ -3,7 +3,7 @@
 ## Project Structure & Modules
 - `api.py`: FastAPI application factory, lifespan/background reconciliation, safe error handlers, and public `/livez`, `/readyz`, and `/metrics` routes. `routes.py`: authenticated `/v1` peer, server, and operation routes.
 - `service.py`: Peer allocation, idempotency, desired/observed views, durable mutation, and exclusive interface reconciliation.
-- `storage.py`: Transactional SQLite desired state, usage and operation history at `WG_DATA_DIR/peers.sqlite3`; `storage_lock.py`: interprocess serialization; `legacy.py`: strict all-or-nothing legacy JSON validation without modifying the original.
+- `storage.py`: Transactional SQLite desired state, usage and operation history at `WG_DATA_DIR/peers.sqlite3`; `storage_schema.py`: schema upgrades and inventory validation; `storage_lock.py`: interprocess serialization; `legacy.py`: strict all-or-nothing legacy JSON validation without modifying the original.
 - `commands.py`: shared timeout-bounded subprocess execution; callers sanitize command-specific failures. `networking.py`: shared Linux interface name and IPv4 client pool validation.
 - `psk.py`: AES-256-GCM protection of per-peer preshared keys with an independent `0600` master key. Back up `psk_master.key` with the database.
 - `wireguard.py`: Typed, timeout-bounded subprocess adapter and observations; `bootstrap.py`: sole container owner of interface, server identity, IPv4 forwarding, and NAT. `service_run`: `api:create_node` bootstraps inside the single worker's lifespan under a shared directory lock.
@@ -11,14 +11,14 @@
 - `settings.py`: Explicit validated environment/`.env` loading; `models.py`: request/response contracts; `errors.py`: safe stable errors; `keys.py`: canonical key validation; `configuration.py`: full IPv4 client configuration/template rendering.
 - `health.py` and `metrics.py`: Storage/convergence readiness and per-application Prometheus collectors with bounded HTTP labels and explicit unavailable observations.
 - `network_metrics.py`: Observed interface MTU and Linux network namespace counters on each scrape. TCP retransmissions cover local sockets only, not forwarded client flows.
-- `stats.py`: VPN summaries and comparable per-peer traffic rates; `cgroups.py`: current-cgroup CPU/RAM and effective limits; `system_info.py`: resource/runtime composition; `telemetry.py`: independent background sampling with freshness-bounded caches.
+- `stats.py`: VPN summaries and comparable per-peer traffic rates; `counters.py`: unsigned totals and 64-bit kernel counters; `cgroups.py`: current-cgroup CPU/RAM and effective limits; `system_info.py`: resource/runtime composition; `telemetry.py`: independent background sampling with freshness-bounded caches.
 - `version.py`: Application `VERSION` read from `pyproject.toml`; `scripts/release_metadata.py`: exact SemVer validation and monotonic image-alias policy.
 - `pyproject.toml` and `uv.lock`: Python 3.14+ dependencies managed with uv; `.python-version` pins the development interpreter.
 - `Makefile`: Development, quality, coverage, and deployment-check targets. `Dockerfile` uses pinned uv/linuxserver images and Alpine's Python, disabling inherited wg-quick, module-loading, and CoreDNS owners.
 - `tests/`: Unit suites for application modules and release metadata. `scripts/smoke_container.py`: disposable server/client/NAT-target integration with a real handshake and recreation/persistence checks.
 - `scripts/smoke_bootstrap.py`: real default-interface startup, invalid authentication rejection, secret-free failures, key permissions/cleanup, token rotation, restart/repair and injected essential-command failure checks.
 - `scripts/smoke_lifecycle.py`: native v0.4.2 upgrade, crash/pending-operation recovery, offline full-directory backup restoration, storage rejection, and checkpoint-based rollback with real client DNS/HTTP/NAT.
-- `scripts/smoke_helpers.py`: bounded Docker commands, polling deadlines, sanitized failures and best-effort cleanup for the three container checks.
+- `scripts/smoke_helpers.py`: shared Docker commands, API probes, WireGuard client, DNS/HTTP target, deadlines, sanitized failures and best-effort cleanup for the three container checks.
 - `.github/workflows/checks.yml`: Reusable Python and native amd64/arm64 container checks; `tests.yml`: PR/main entry point; `publish-docker.yml`: metadata, publication, published-digest verification, and eligible alias promotion; `release.yml`: release after verification.
 - `renovate.json`: Weekly Python, lockfile, Actions, and Docker update configuration.
 - Keep `AGENTS.md` and `CLAUDE.md` synchronized. Preserve the user's README introduction and all contributor blocks when updating documentation.

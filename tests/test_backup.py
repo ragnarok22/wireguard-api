@@ -8,6 +8,7 @@ import tarfile
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from threading import Event
+from typing import override
 
 import pytest
 from conftest import public_key
@@ -85,7 +86,8 @@ def test_backup_serializes_first_psk_but_releases_lock_before_compression(
     restored = store_at(stage, BINDING)
     assert restored.peer_psk(first) == public_key(2)
     assert restored.get_peer(second.id) is None
-    assert restored.get_operation(deletion.id).status == "complete"
+    operation = restored.get_operation(deletion.id)
+    assert operation is not None and operation.status == "complete"
 
 
 def test_authenticated_before_unpacking(node_dir, tmp_path):
@@ -108,7 +110,8 @@ def test_authenticated_before_unpacking(node_dir, tmp_path):
 
 def test_crypto_limits_and_interrupted_read(monkeypatch):
     class Interrupted(io.BytesIO):
-        def read(self, size):
+        @override
+        def read(self, size=-1):
             return super().read(size) if not self.tell() else b""
 
     data = io.BytesIO()
@@ -118,6 +121,73 @@ def test_crypto_limits_and_interrupted_read(monkeypatch):
     monkeypatch.setattr(backup_crypto, "MAX_ARCHIVE", 1)
     with pytest.raises(StorageError, match="size limit"):
         backup_crypto.encrypt(io.BytesIO(b"test"), data, PASSWORD)
+
+
+def test_archive_limit_round_trip_excludes_manifest(node_dir, tmp_path, monkeypatch):
+    limit = sum((node_dir / name).stat().st_size for name in backup.REQUIRED)
+    monkeypatch.setattr(backup, "MAX_ARCHIVE", limit)
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    archive = snapshot(node_dir)
+    backup.verify(archive, PASSWORD, stage)
+
+    monkeypatch.setattr(backup, "MAX_ARCHIVE", limit - 1)
+    with pytest.raises(StorageError, match="size limit"):
+        backup._snapshot(node_dir, tmp_path, BINDING)
+    assert not (tmp_path / DATABASE).exists()
+    rejected = tmp_path / "rejected"
+    rejected.mkdir()
+    with pytest.raises(StorageError, match="size limit"):
+        backup.verify(archive, PASSWORD, rejected)
+
+
+def test_manifest_limit_applies_in_both_directions(node_dir, tmp_path, monkeypatch):
+    archive = snapshot(node_dir)
+    monkeypatch.setattr(backup, "MAX_MANIFEST", 1)
+    with pytest.raises(StorageError, match="manifest exceeds size limit"):
+        snapshot(node_dir)
+    with pytest.raises(StorageError, match="Unsafe"):
+        backup.verify(archive, PASSWORD, tmp_path)
+    assert not (tmp_path / MANIFEST).exists()
+
+
+@pytest.mark.parametrize("content", [b"short", b"too long"])
+def test_copy_rejects_changed_size_without_writing_excess(content):
+    output = io.BytesIO()
+    with pytest.raises(StorageError):
+        backup._copy_exact(io.BytesIO(content), output, 6)
+    assert output.getvalue() == content[:6]
+
+
+def test_unpack_rejects_oversized_auxiliary_before_copy(tmp_path):
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w:gz") as tar:
+        item = tarfile.TarInfo("peers.json")
+        item.size = 16 * 1024**2 + 1
+        tar.addfile(item, io.BytesIO(bytes(item.size)))
+    raw.seek(0)
+    with pytest.raises(StorageError, match="Unsafe"):
+        backup._unpack(raw, tmp_path)
+    assert not (tmp_path / "peers.json").exists()
+
+
+def test_snapshot_staging_files_are_private(node_dir, tmp_path, monkeypatch):
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    connect = sqlite3.connect
+
+    def check_permissions(path, **kwargs):
+        if path == stage / DATABASE:
+            assert path.stat().st_mode & 0o777 == 0o600
+        return connect(path, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", check_permissions)
+    old_umask = os.umask(0)
+    try:
+        backup._snapshot(node_dir, stage, BINDING)
+    finally:
+        os.umask(old_umask)
+    assert all(path.stat().st_mode & 0o777 == 0o600 for path in stage.iterdir())
 
 
 @pytest.mark.parametrize("issue", ["limit", "timeout", "fifo", "mismatch"])
@@ -160,7 +230,9 @@ def test_authenticated_but_invalid_archive(node_dir, tmp_path, monkeypatch, issu
         tarfile.open(fileobj=edited, mode="w:gz") as target,
     ):
         for item in source:
-            data = source.extractfile(item).read()
+            stream = source.extractfile(item)
+            assert stream is not None
+            data = stream.read()
             if item.name == MANIFEST:
                 if issue == "missing":
                     continue

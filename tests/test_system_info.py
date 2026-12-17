@@ -4,19 +4,10 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
+from conftest import ResourceReader
 
 from cgroups import CgroupReader, CpuReading, MemoryReading, Resources
 from system_info import SystemCollector
-
-
-class ResourceReader(CgroupReader):
-    def __init__(self) -> None:
-        self.resources = Resources(
-            "cgroup_v2", CpuReading("group", 2, 0.5), MemoryReading(64, 256, 256)
-        )
-
-    def read(self) -> Resources:
-        return self.resources
 
 
 @pytest.fixture

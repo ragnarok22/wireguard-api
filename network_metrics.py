@@ -6,6 +6,8 @@ from pathlib import Path
 
 from prometheus_client.core import CounterMetricFamily, GaugeMetricFamily, Metric
 
+from counters import uint64
+
 _SNMP = Path("/proc/net/snmp")
 _INTERFACES = Path("/sys/class/net")
 
@@ -49,8 +51,11 @@ def _read_counters() -> dict[tuple[str, str], int]:
                 return {}
             for name, value in zip(names, values, strict=True):
                 key = (protocol, name)
-                if key in _COUNTERS and value.isdecimal() and len(value) <= 20:
-                    counters[key] = int(value)
+                if key in _COUNTERS:
+                    try:
+                        counters[key] = uint64(value)
+                    except ValueError:
+                        continue
     except OSError, ValueError:
         return {}
     return counters
@@ -63,7 +68,7 @@ class NetworkMetrics:
     def collect(self) -> Iterator[Metric]:
         try:
             path = _INTERFACES / self.interface / "mtu"
-            mtu = int(path.read_text(encoding="ascii"))
+            mtu = uint64(path.read_text(encoding="ascii").strip())
         except OSError, ValueError:
             mtu = float("nan")
         yield GaugeMetricFamily(

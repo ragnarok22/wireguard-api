@@ -8,16 +8,17 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from commands import run_command
+from counters import uint64
 from errors import WireGuardError
-from keys import validate_key
+from keys import validate_key, validate_nonzero_key
 from networking import is_interface_name
-from psk import psk_digest, validate_psk
+from psk import psk_digest
 
 if TYPE_CHECKING:
     from storage import PeerRecord
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class PeerStats:
     public_key: str
     allowed_ips: tuple[str, ...]
@@ -49,12 +50,6 @@ class Snapshot:
         )
 
 
-def _unsigned(value: str) -> int:
-    if re.fullmatch(r"[0-9]+", value) is None:
-        raise ValueError("Invalid unsigned integer")
-    return int(value)
-
-
 class WireGuard:
     def __init__(self, interface: str = "wg0", timeout: float = 5.0) -> None:
         if not is_interface_name(interface):
@@ -81,8 +76,8 @@ class WireGuard:
             if len(header) != 4:
                 raise ValueError("Invalid interface header")
             _, public_key, listen_port, fwmark = header
-            validate_key(public_key)
-            if _unsigned(listen_port) > 65535:
+            validate_nonzero_key(public_key)
+            if uint64(listen_port) > 65535:
                 raise ValueError("Invalid listen port")
             if fwmark != "off":
                 if re.fullmatch(r"(?:[0-9]+|0x[0-9a-fA-F]+)", fwmark) is None:
@@ -107,8 +102,8 @@ class WireGuard:
                 for network in allowed_ips:
                     if str(ipaddress.ip_network(network, strict=True)) != network:
                         raise ValueError("Noncanonical allowed network")
-                latest_handshake = _unsigned(handshake)
-                persistent_keepalive = 0 if keepalive == "off" else _unsigned(keepalive)
+                latest_handshake = uint64(handshake)
+                persistent_keepalive = 0 if keepalive == "off" else uint64(keepalive)
                 if persistent_keepalive > 65535:
                     raise ValueError("Invalid keepalive")
                 peers[key] = PeerStats(
@@ -116,8 +111,8 @@ class WireGuard:
                     allowed_ips=allowed_ips,
                     endpoint=None if endpoint == "(none)" else endpoint,
                     latest_handshake=latest_handshake or None,
-                    transfer_rx=_unsigned(rx),
-                    transfer_tx=_unsigned(tx),
+                    transfer_rx=uint64(rx),
+                    transfer_tx=uint64(tx),
                     persistent_keepalive=persistent_keepalive,
                 )
             return Snapshot(public_key, peers, digests)
@@ -126,8 +121,8 @@ class WireGuard:
 
     def gen_keys(self) -> tuple[str, str]:
         try:
-            private_key = validate_key(self._run(["wg", "genkey"]).strip())
-            public_key = validate_key(
+            private_key = validate_nonzero_key(self._run(["wg", "genkey"]).strip())
+            public_key = validate_nonzero_key(
                 self._run(["wg", "pubkey"], input_text=private_key + "\n").strip()
             )
         except ValueError:
@@ -136,15 +131,15 @@ class WireGuard:
 
     def gen_psk(self) -> str:
         try:
-            return validate_psk(self._run(["wg", "genpsk"]).strip())
+            return validate_nonzero_key(self._run(["wg", "genpsk"]).strip())
         except ValueError:
             raise WireGuardError("Invalid generated WireGuard PSK") from None
 
     def add_peer(self, public_key: str, address: str, psk: str | None = None) -> None:
         try:
-            validate_key(public_key)
+            validate_nonzero_key(public_key)
             if psk is not None:
-                validate_psk(psk)
+                validate_nonzero_key(psk)
             network = ipaddress.IPv4Network(address, strict=True)
             if network.prefixlen != 32 or str(network) != address:
                 raise ValueError("Expected a canonical IPv4 host network")

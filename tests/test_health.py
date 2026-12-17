@@ -4,13 +4,11 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
-from conftest import FakeWireGuard, public_key
+from conftest import GENERATED, FakeWireGuard, node_settings, public_key, start_node
 
 import health
 from errors import StorageError, WireGuardError
-from models import PeerCreate
 from service import PeerService
-from storage import Store
 from version import VERSION
 from wireguard import PeerStats, WireGuard
 
@@ -34,7 +32,7 @@ def test_unconverged_inventory_is_not_ready(
     http_node: PeerService, http_kernel: FakeWireGuard, failure: str
 ) -> None:
     http_kernel.fail_add = failure == "pending"
-    created = http_node.create(PeerCreate(key_mode="generated"), "health-peer")
+    created = http_node.create(GENERATED, "health-peer")
     if failure == "unknown":
         http_kernel.peers[public_key(999)] = PeerStats(
             public_key(999), ("10.13.13.99/32",), None, None, 0, 0, 0
@@ -52,17 +50,12 @@ def test_unconverged_inventory_is_not_ready(
 
 
 def test_real_wireguard_observation_failure_is_not_an_empty_healthy_inventory(
-    http_node: PeerService, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     backend = WireGuard()
     command = Mock(side_effect=WireGuardError("WireGuard unavailable"))
     monkeypatch.setattr(backend, "_run", command)
-    node = PeerService(
-        http_node.settings,
-        Store(tmp_path / "real.sqlite3", "wg0", str(http_node.settings.server_address)),
-        backend,
-    )
-    node.initialize()
+    node = start_node(node_settings(tmp_path), backend)
     result = health.readiness(node)
     assert result.status == "not_ready"
     assert result.reason == "wireguard_unavailable"

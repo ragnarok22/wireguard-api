@@ -1,7 +1,6 @@
 """WireGuard keys are canonical Base64-encoded 32-byte values."""
 
 import base64
-import binascii
 import os
 import stat
 import tempfile
@@ -9,14 +8,23 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 
+_ZERO_KEY = base64.b64encode(bytes(32)).decode("ascii")
+
 
 def validate_key(value: str) -> str:
     try:
         raw = base64.b64decode(value, validate=True)
-    except (ValueError, binascii.Error) as exc:
-        raise ValueError("Expected a Base64-encoded 32-byte WireGuard key") from exc
+    except ValueError:
+        raise ValueError("Expected a Base64-encoded 32-byte WireGuard key") from None
     if len(raw) != 32 or base64.b64encode(raw).decode("ascii") != value:
         raise ValueError("Expected a canonical Base64-encoded 32-byte WireGuard key")
+    return value
+
+
+def validate_nonzero_key(value: str) -> str:
+    """The zero sentinel cannot identify a peer and clears WireGuard secrets."""
+    if validate_key(value) == _ZERO_KEY:
+        raise ValueError("Expected a nonzero WireGuard key")
     return value
 
 
@@ -28,13 +36,13 @@ def read_private_text(path: Path, limit: int, *, repair: bool = True) -> str:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
             raise ValueError("Invalid private file")
-        if repair:
+        if repair and stat.S_IMODE(info.st_mode) != 0o600:
             os.fchmod(stream.fileno(), 0o600)
         return stream.read(limit)
 
 
 def read_private(path: Path, *, repair: bool = True) -> str:
-    return validate_key(read_private_text(path, 128, repair=repair).strip())
+    return validate_nonzero_key(read_private_text(path, 128, repair=repair).strip())
 
 
 @contextmanager

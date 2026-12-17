@@ -140,13 +140,20 @@ def test_network_metrics_export_kernel_totals_and_follow_resets(
         assert samples(payload, name) == [({}, expected)]
 
     # A partial read after namespace recreation must not repeat earlier samples.
-    snmp.write_text("Tcp: RetransSegs\nTcp: 0\nIp: FragFails\nIp: -1\n")
+    snmp.write_text(
+        "Tcp: RetransSegs\nTcp: 0\n"
+        f"Ip: FragFails FragOKs FragCreates\nIp: -1 {2**64} 3\n"
+    )
+    (tmp_path / "tun1" / "mtu").write_text(str(2**64))
     payload = metrics.render(snapshot(), 0)
+    assert math.isnan(samples(payload, "wireguard_interface_mtu_bytes")[0][1])
     assert samples(payload, "wireguard_netns_stats_available") == [({}, 0)]
     assert samples(payload, "wireguard_netns_tcp_retransmitted_segments_total") == [
         ({}, 0)
     ]
     assert not samples(payload, "wireguard_netns_ipv4_fragmentation_failures_total")
+    assert not samples(payload, "wireguard_netns_ipv4_fragmentations_total")
+    assert samples(payload, "wireguard_netns_ipv4_fragments_created_total") == [({}, 3)]
 
 
 @pytest.mark.parametrize(

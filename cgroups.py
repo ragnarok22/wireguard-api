@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Literal
 
+from counters import uint64
+
 Source = Literal["cgroup_v1", "cgroup_v2", "unavailable"]
 
 
@@ -36,12 +38,6 @@ class Resources:
 
 def _unescape(value: str) -> str:
     return re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), value)
-
-
-def _unsigned(value: str) -> int:
-    if not value.isascii() or not value.isdecimal():
-        raise ValueError("Invalid resource counter")
-    return int(value)
 
 
 def _path(value: str) -> PurePosixPath:
@@ -115,33 +111,25 @@ class CgroupReader:
                 line.split()
                 for line in (location[0] / "cpu.stat").read_text().splitlines()
             )
-            total = _unsigned(counters["usage_usec"]) / 1_000_000
-            for value in self._ancestors(location, "cpu.max"):
-                quota, period = value.split()
-                period_value = _unsigned(period)
-                if period_value == 0:
-                    raise ValueError("Invalid CPU period")
-                if quota != "max":
-                    capacity = _unsigned(quota) / period_value
-                    if capacity == 0:
-                        raise ValueError("Invalid CPU quota")
-                    capacities.append(capacity)
+            total = uint64(counters["usage_usec"]) / 1_000_000
+            limits = (value.split() for value in self._ancestors(location, "cpu.max"))
+            unlimited = "max"
         else:
             location = locations["cpuacct"]
-            total = _unsigned((location[0] / "cpuacct.usage").read_text().strip()) / 1e9
+            total = uint64((location[0] / "cpuacct.usage").read_text().strip()) / 1e9
             quotas = self._ancestors(locations["cpu"], "cpu.cfs_quota_us")
             periods = self._ancestors(locations["cpu"], "cpu.cfs_period_us")
-            if len(quotas) != len(periods):
-                raise ValueError("Incomplete CPU hierarchy")
-            for quota, period in zip(quotas, periods, strict=True):
-                period_value = _unsigned(period)
-                if period_value == 0:
-                    raise ValueError("Invalid CPU period")
-                if quota != "-1":
-                    capacity = _unsigned(quota) / period_value
-                    if capacity == 0:
-                        raise ValueError("Invalid CPU quota")
-                    capacities.append(capacity)
+            limits = zip(quotas, periods, strict=True)
+            unlimited = "-1"
+        for quota, period in limits:
+            period_value = uint64(period)
+            if period_value == 0:
+                raise ValueError("Invalid CPU period")
+            if quota != unlimited:
+                quota_value = uint64(quota)
+                if quota_value == 0:
+                    raise ValueError("Invalid CPU quota")
+                capacities.append(quota_value / period_value)
         return CpuReading(
             f"{source}:{location[0]}", total, min(capacities, default=None)
         )
@@ -153,7 +141,7 @@ class CgroupReader:
                     _, count, unit = line.split()
                     if unit != "kB":
                         raise ValueError("Invalid memory unit")
-                    return _unsigned(count) * 1024 or None
+                    return uint64(count) * 1024 or None
         except OSError, ValueError:
             pass
         return None
@@ -167,12 +155,12 @@ class CgroupReader:
         else:
             location = locations["memory"]
             used_file, limit_file = "memory.usage_in_bytes", "memory.limit_in_bytes"
-        used = _unsigned((location[0] / used_file).read_text().strip())
+        used = uint64((location[0] / used_file).read_text().strip())
         limits = []
         for value in self._ancestors(location, limit_file):
             if value == "max" and source == "cgroup_v2":
                 continue
-            limit = _unsigned(value)
+            limit = uint64(value)
             # v1 represents 'unlimited' as a page-aligned LONG_MAX sentinel.
             if source == "cgroup_v1" and limit >= 1 << 60:
                 continue

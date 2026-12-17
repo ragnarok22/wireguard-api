@@ -13,7 +13,7 @@ from keys import (
     read_private,
     read_private_text,
     staged_private,
-    validate_key,
+    validate_nonzero_key,
 )
 from networking import is_interface_name
 from storage_lock import StorageLock, directory_lock
@@ -93,7 +93,7 @@ def pinned_key(
     public = value.pop("server_public_key", None)
     if value != binding or not isinstance(public, str):
         raise ValueError
-    return validate_key(public)
+    return validate_nonzero_key(public)
 
 
 def _load_identity(
@@ -117,11 +117,13 @@ def _load_identity(
         ):
             raise ValueError
         if key.name not in files and "peers.json" not in files:
-            generated = validate_key(commands.run(["wg", "genkey"]).strip())
+            generated = validate_nonzero_key(commands.run(["wg", "genkey"]).strip())
             publish_private(key, generated + "\n")
 
     private = read_private(key)
-    public = validate_key(commands.run(["wg", "pubkey"], private + "\n").strip())
+    public = validate_nonzero_key(
+        commands.run(["wg", "pubkey"], private + "\n").strip()
+    )
     if pinned is None:
         content = json.dumps({**binding, "server_public_key": public}) + "\n"
         with staged_private(manifest, content) as temporary:

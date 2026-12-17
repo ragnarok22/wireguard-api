@@ -2,17 +2,16 @@
 
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from ipaddress import IPv4Address, IPv4Interface
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from conftest import FakeWireGuard
+from conftest import FakeWireGuard, node_settings, restart, start_node
 from conftest import peer_stats as stats
 from conftest import public_key as key
-from pydantic import SecretStr
 
 import service as service_module
 import storage
@@ -25,24 +24,12 @@ from errors import (
 )
 from models import CreateResult, PeerCreate
 from service import PeerService
-from settings import Settings
-from storage import Store
 from wireguard import Snapshot
 
 
 @pytest.fixture
 def node(tmp_path: Path) -> PeerService:
-    settings = Settings(
-        api_token=SecretStr("test-secret"),
-        server_endpoint="node.example.org:51820",
-        data_dir=tmp_path,
-    )
-    store = Store(
-        tmp_path / "peers.sqlite3", settings.interface, str(settings.server_address)
-    )
-    service = PeerService(settings, store, FakeWireGuard())
-    service.initialize()
-    return service
+    return start_node(node_settings(tmp_path), FakeWireGuard())
 
 
 def backend(node: PeerService) -> FakeWireGuard:
@@ -175,11 +162,7 @@ def test_delete_pending_survives_restart_and_never_resurrects(
         create(node)
     kernel.before_remove = None
     setattr(kernel, failure, False)
-    restarted_store = Store(
-        node.store.path, node.settings.interface, str(node.settings.server_address)
-    )
-    restarted = PeerService(node.settings, restarted_store, kernel)
-    restarted.initialize()
+    restarted = restart(node)
     restarted.reconcile()
     assert restarted.store.get_peer(result.peer.id) is None
     assert restarted.operation(operation.id).status == "complete"
@@ -224,13 +207,9 @@ def test_converged_reconciliation_takes_one_fresh_snapshot(node: PeerService) ->
     assert not kernel.events
 
 
-def test_reconcile_verifies_pending_creates_in_one_batch(node: PeerService) -> None:
-    kernel = backend(node)
-    pending = [
-        node.store.create_peer(key(i), f"10.13.13.{i}", psk=key(i + 100))
-        for i in range(2, 22)
-    ]
-    before = kernel.observations
+@contextmanager
+def trace_storage():
+    """Count connections and committed writes without retaining SQL parameters."""
     connect = sqlite3.connect
     statements = []
 
@@ -239,19 +218,59 @@ def test_reconcile_verifies_pending_creates_in_one_batch(node: PeerService) -> N
         connection.set_trace_callback(lambda sql: statements.append(sql.split()[0]))
         return connection
 
+    with patch.object(sqlite3, "connect", side_effect=traced) as connections:
+        yield connections, statements
+
+
+def test_reconcile_verifies_pending_creates_in_one_batch(node: PeerService) -> None:
+    kernel = backend(node)
+    pending = [
+        node.store.create_peer(key(i), f"10.13.13.{i}", psk=key(i + 100))
+        for i in range(2, 22)
+    ]
+    before = kernel.observations
     with (
-        patch.object(sqlite3, "connect", side_effect=traced) as connections,
+        trace_storage() as (connections, statements),
         patch.object(storage, "load_cipher", wraps=storage.load_cipher) as loads,
     ):
         node.reconcile()
-    assert connections.call_count <= 5
-    assert statements.count("BEGIN") <= 2
+    assert connections.call_count <= 4
+    assert statements.count("COMMIT") <= 2
     assert statements.count("SELECT") <= 4
     assert loads.call_count == 1
     assert kernel.observations - before == 2
     assert len(kernel.events) == len(pending)
     assert all(node.operation(op.id).status == "complete" for _, op in pending)
     assert node.is_ready()
+
+
+def test_mixed_psk_confirmations_use_one_transaction(node: PeerService) -> None:
+    for i in range(2, 22):
+        node.store.create_peer(
+            key(i), f"10.13.13.{i}", psk=key(i + 100) if i % 2 else None
+        )
+    node.reconcile()
+    for peer in node.store.list_peers():
+        preparation = (
+            None if peer.psk_digest else node.prepare_psk(peer.id).preparation_id
+        )
+        node.store.request_psk(peer.id, preparation)
+    with trace_storage() as (connections, statements):
+        node.reconcile()
+    assert statements.count("COMMIT") == 1
+    assert connections.call_count <= 3
+    assert len(backend(node).psks) == 10
+    assert node.is_ready()
+
+
+def test_idle_observations_use_one_connection_each_and_no_writes(node):
+    create(node)
+    node.stats_sample()
+    for observe in (node.stats_sample, node.reconcile, node.is_ready):
+        with trace_storage() as (connections, statements):
+            observe()
+        assert connections.call_count == 1
+        assert "COMMIT" not in statements
 
 
 @pytest.mark.parametrize("damage", ["sealed", "master"])
@@ -494,17 +513,10 @@ def test_forbidden_addresses_are_422_without_keys_or_kernel_changes(
 
 
 def test_pool_exhaustion_is_409(tmp_path: Path) -> None:
-    settings = Settings(
-        api_token=SecretStr("test-secret"),
-        server_endpoint="node.example.org",
-        server_address=IPv4Interface("10.0.0.1/30"),
+    settings = node_settings(tmp_path).model_copy(
+        update={"server_address": IPv4Interface("10.0.0.1/30")}
     )
-    node = PeerService(
-        settings,
-        Store(tmp_path / "small.sqlite3", "wg0", "10.0.0.1/30"),
-        FakeWireGuard(),
-    )
-    node.initialize()
+    node = start_node(settings, FakeWireGuard())
     assert create(node).peer.address == "10.0.0.2"
     with pytest.raises(ConflictError) as exc:
         create(node, "second")
@@ -617,14 +629,7 @@ def test_failure_to_record_error_preserves_original_pending_result(
 def test_concurrent_creates_across_services_share_exclusive_allocation(
     node: PeerService,
 ) -> None:
-    services = [node] + [
-        PeerService(
-            node.settings,
-            Store(node.store.path, "wg0", str(node.settings.server_address)),
-            node.backend,
-        )
-        for _ in range(3)
-    ]
+    services = [node] + [restart(node) for _ in range(3)]
 
     def allocate(index: int) -> CreateResult:
         return create(services[index % len(services)], f"concurrent-{index}")

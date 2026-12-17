@@ -148,7 +148,9 @@ def test_valid_interface_names(name: str) -> None:
     assert settings.interface == settings.egress_interface == name
 
 
-@pytest.mark.parametrize("name", ["", "-wg0", "a" * 16, "wg 0", "wg0\n", "wg0;id", "é"])
+@pytest.mark.parametrize(
+    "name", ["", ".", "..", "-wg0", "a" * 16, "wg 0", "wg0\n", "wg0;id", "é"]
+)
 @pytest.mark.parametrize("field", ["interface", "egress_interface"])
 def test_reject_invalid_interfaces(name: str, field: str) -> None:
     with pytest.raises(ValidationError, match="Linux interface"):
