@@ -6,11 +6,12 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
+from threading import Event
 from unittest.mock import patch
 
 import pytest
 from fastapi import FastAPI
-from prometheus_client import REGISTRY
+from prometheus_client import REGISTRY, CollectorRegistry, generate_latest
 from prometheus_client.parser import text_string_to_metric_families
 from starlette.requests import Request
 from starlette.responses import Response
@@ -330,6 +331,36 @@ def test_invalid_route_metadata_uses_unmatched_label() -> None:
     assert samples(metrics.render(None, 0), _COUNT)[0][0]["endpoint"] == "__unmatched__"
 
 
+def test_middleware_finishes_while_scrape_is_paused() -> None:
+    metrics = Metrics()
+    app = make_app(metrics)
+    exporting, resume = Event(), Event()
+
+    def paused_export(registry: CollectorRegistry) -> bytes:
+        exporting.set()
+        assert resume.wait(timeout=5)
+        return generate_latest(registry)
+
+    with (
+        patch("metrics.generate_latest", paused_export),
+        ThreadPoolExecutor(max_workers=2) as executor,
+    ):
+        scrape = executor.submit(metrics.render, snapshot(_PEER), 0)
+        try:
+            assert exporting.wait(timeout=2)
+            request = executor.submit(asyncio.run, invoke(app, scope("/peers/one")))
+            assert request.result(timeout=2)[0]["status"] == 200
+        finally:
+            resume.set()
+        assert samples(scrape.result(), _TRANSFER_RX) == [
+            ({"public_key": "peer-one="}, 123)
+        ]
+
+    payload = metrics.render(snapshot(), 0)
+    assert samples(payload, _COUNT)[0][1] == 1
+    assert samples(payload, _DURATION + "_count")[0][1] == 1
+
+
 def test_concurrent_renders_and_requests_keep_scrapes_coherent() -> None:
     metrics = Metrics()
 
@@ -345,4 +376,8 @@ def test_concurrent_renders_and_requests_keep_scrapes_coherent() -> None:
                 ({"public_key": f"peer-{index}"}, 123)
             ]
             assert samples(payload, "wireguard_pending_operations") == [({}, index)]
+            assert (
+                samples(payload, _COUNT)[0][1]
+                == samples(payload, _DURATION + "_count")[0][1]
+            )
     assert samples(metrics.render(snapshot(), 0), _COUNT)[0][1] == 40

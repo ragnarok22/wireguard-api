@@ -10,6 +10,7 @@ from prometheus_client import (
     Histogram,
     generate_latest,
 )
+from prometheus_client.core import Metric
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from network_metrics import NetworkMetrics
@@ -21,27 +22,47 @@ _METHODS = frozenset(
 _SKIPPED_PATHS = frozenset({"/metrics", "/livez", "/readyz"})
 
 
-class Metrics:
-    """Own all collectors and serialize scrapes with request updates."""
+class _HttpMetrics:
+    """Update and snapshot request counts and durations together."""
 
-    def __init__(self, interface: str = "wg0") -> None:
-        self.registry = CollectorRegistry()
-        self.registry.register(NetworkMetrics(interface))
+    def __init__(self) -> None:
         self._lock = Lock()
-        self._peer_keys: set[str] = set()
         self._requests = Counter(
             "wireguard_api_requests_total",
             "Total HTTP requests",
             ["method", "endpoint", "status_code"],
-            registry=self.registry,
+            registry=None,
         )
         self._duration = Histogram(
             "wireguard_api_request_duration_seconds",
             "HTTP request duration in seconds",
             ["method", "endpoint"],
             buckets=(0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0),
-            registry=self.registry,
+            registry=None,
         )
+
+    def observe(
+        self, method: str, endpoint: str, status_code: int, duration: float
+    ) -> None:
+        with self._lock:
+            self._requests.labels(method, endpoint, str(status_code)).inc()
+            self._duration.labels(method, endpoint).observe(duration)
+
+    def collect(self) -> list[Metric]:
+        with self._lock:
+            return [*self._requests.collect(), *self._duration.collect()]
+
+
+class Metrics:
+    """Own per-application collectors and serialize WireGuard scrapes."""
+
+    def __init__(self, interface: str = "wg0") -> None:
+        self.registry = CollectorRegistry()
+        self.registry.register(NetworkMetrics(interface))
+        self._http = _HttpMetrics()
+        self.registry.register(self._http)
+        self._scrape_lock = Lock()
+        self._peer_keys: set[str] = set()
         self._available = Gauge(
             "wireguard_available",
             "Whether the WireGuard snapshot is available",
@@ -79,13 +100,11 @@ class Metrics:
     def observe_request(
         self, method: str, endpoint: str, status_code: int, duration: float
     ) -> None:
-        with self._lock:
-            self._requests.labels(method, endpoint, str(status_code)).inc()
-            self._duration.labels(method, endpoint).observe(duration)
+        self._http.observe(method, endpoint, status_code, duration)
 
     def render(self, snapshot: Snapshot | None, pending: int) -> bytes:
         """Publish a coherent snapshot, removing unavailable or vanished peers."""
-        with self._lock:
+        with self._scrape_lock:
             peers = snapshot.peers if snapshot is not None else {}
             current_keys = set(peers)
             for key in self._peer_keys - current_keys:
