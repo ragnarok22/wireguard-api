@@ -1,5 +1,4 @@
 #!/usr/bin/with-contenv sh
 set -eu
 cd /app
-python -c 'from bootstrap import bootstrap; from settings import Settings; bootstrap(Settings.load())'
-exec uvicorn api:create_app --factory --host 0.0.0.0 --port 8008 --workers 1
+exec uvicorn api:create_node --factory --host 0.0.0.0 --port 8008 --workers 1

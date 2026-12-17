@@ -16,6 +16,7 @@ ready-to-import WireGuard configs.
 - [Features](#features)
 - [Deployment](#deployment)
 - [Configuration](#configuration)
+- [Local administration](#local-administration)
 - [Upgrading an existing deployment](#upgrading-an-existing-deployment)
 - [Compatibility policy](#compatibility-policy)
 - [Usage](#usage)
@@ -39,6 +40,8 @@ ready-to-import WireGuard configs.
   reconciliation retries pending work and restores peers after recreation.
 - **Monitoring:** separate public liveness and readiness probes, plus Prometheus
   request, availability, pending-operation, traffic, and handshake metrics.
+- **Local administration:** encrypted live backups, offline verification,
+  controlled restore and read-only diagnostics from the Compose host.
 
 On a fresh deployment, the container creates `wg0` at `10.13.13.1/24`, listens
 on UDP `51820`, and configures IPv4 forwarding and subnet-scoped NAT. The API
@@ -58,8 +61,8 @@ another peer manager. Client routes use only `0.0.0.0/0`, not IPv6.
   can additionally grant `SYS_MODULE` and mount `/lib/modules`.
 
 Run one container/process owner per node and persistent directory. `service_run`
-starts bootstrap followed by Uvicorn with **one worker**; use the same model for
-direct application deployments. The interprocess storage lock serializes mutations,
+starts **one Uvicorn worker** that bootstraps the node before serving. Use the
+same model for direct deployments. The interprocess storage lock serializes mutations,
 but does not make multiple reconcilers, wg-quick, or another manager supported
 owners of the same interface.
 
@@ -236,6 +239,7 @@ Keep the entire data directory across container recreation:
 | `peers.sqlite3` | Sole source of truth for UUID peers, reserved addresses, operation history, idempotency records, and per-peer usage checkpoints. |
 | `peers.sqlite3.initialized` | Records completed SQLite initialization. Keep it with the database to prevent a second legacy import after an incomplete restore. |
 | `peers.sqlite3.lock` | Interprocess lock serializing allocation, persistence, and kernel mutation. |
+| `.bootstrap.lock` | Serializes identity checks and publication during startup. |
 | `bootstrap.json` | Pins the interface name, server address/pool and expected `server_public_key` to this volume. |
 | `server_private.key` | Server identity. Automatic generation is limited to new nodes. Keep the original key with its matching `bootstrap.json`. |
 | `psk_master.key` | Independent AES-256-GCM key, generated on the first PSK creation or preparation. Keep it with the matching database. |
@@ -243,8 +247,8 @@ Keep the entire data directory across container recreation:
 
 The database and bootstrap identity files are created with restrictive `0600`
 permissions; existing server-key permissions are repaired to `0600`. Client
-private keys are never persisted. Back up the data directory with the service
-stopped so the database and server identity stay consistent.
+private keys are never persisted. Use the [local CLI](#local-administration)
+for live backups. Stop the service before copying the directory directly.
 
 Before upgrading a node whose `bootstrap.json` lacks `server_public_key`,
 compare the current server public key with the `[Peer]` public key in a trusted
@@ -260,6 +264,110 @@ Token rotation does not change PSKs. Encryption protects a database-only copy;
 anyone with the **whole directory** has both the ciphertext and the key. If
 stored PSKs cannot be authenticated, startup stops. Restore the matching
 checkpoint rather than generating a replacement master key.
+
+## Local administration
+
+Run `./wireguard-api` from the Compose project directory on the node host.
+The launcher uses Python 3.10+ (standard library), local Docker and the
+`app` image. Build or pull the matching image first. It expects this project's
+`./config` bind mount and a trusted local filesystem supporting `flock` and
+atomic directory exchange. The launcher needs access to Docker and permission
+to replace `./config`. Keep its Python modules together if adding the project
+directory to `PATH`.
+
+These commands have no HTTP endpoints. The running container has no Docker
+socket. Backup and recovery use disposable containers with networking disabled
+and read-only access to the source. Keep your `.env`, exact image digest and
+backup passphrase separately in secure storage.
+
+### Create and verify an encrypted backup
+
+```bash
+./wireguard-api backup
+# Or choose the output path explicitly:
+./wireguard-api backup --output backups/node.tar.enc
+./wireguard-api backup verify backups/node.tar.enc
+```
+
+The default file is `backups/wireguard-<UTC timestamp>.tar.enc` (`0600`).
+Existing files are never overwritten. Use a strong, unique passphrase at the
+hidden prompt. For unattended use, add `--passphrase-file /secure/backup.pass`
+to any backup, verification or restore command. Use one line in a regular file
+with mode `0400` or `0600`, outside the project and data directory. The helper
+receives it via stdin. Losing the passphrase makes recovery impossible.
+
+VPN forwarding continues during backup. Management writes and accounting may
+pause briefly while the tool takes a consistent SQLite snapshot and copies the
+matching identity and keys. Compression and encryption run after releasing the
+write lock. The archive includes:
+
+- SQLite state, including committed WAL changes, operation and idempotency
+  history, usage totals and `peers.sqlite3.initialized`.
+- `bootstrap.json`, `server_private.key`, and any `psk_master.key` or legacy
+  `peers.json`. The legacy file stays inactive.
+- An encrypted manifest with UTC time, format, application and schema versions,
+  node identity and per-file SHA-256 digests.
+
+Format 1 uses Argon2id (64 MiB, three passes, four lanes, random salt) and
+AES-256-GCM with a fresh nonce. Verification authenticates the archive before
+reading tar entries, checks file digests, server identity, SQLite integrity,
+foreign keys and every stored PSK. It requires the exact producing application
+version and SQLite schema 3. To verify elsewhere without `.env` or a node,
+use `./wireguard-api backup verify backups/node.tar.enc --image IMAGE` with
+the matching image already available locally.
+
+Allow temporary space for the database snapshot and compressed archive.
+The tool limits archived data to 4 GiB, each auxiliary node file to 16 MiB
+and the SQLite copy to approximately four seconds. For larger installations,
+custom mounts, legacy nodes without a pinned key, extra files under `/config`,
+or pre-upgrade rollback, retain a [full offline checkpoint](#consistent-offline-backups).
+
+### Restore a node
+
+```bash
+./wireguard-api restore backups/node.tar.enc --dry-run
+docker compose stop app
+./wireguard-api restore backups/node.tar.enc
+```
+
+The dry run checks the archive and destination identity while the node can
+still serve traffic. For recovery on a new host, restore the deployment settings
+and matching image and create an empty `./config` with `mkdir -m 700 config`.
+An existing nonempty destination must have the matching pinned identity.
+If its manifest is damaged, retain the entire stopped directory separately
+and use an empty destination.
+
+Restore checks that `app` is stopped, locks the directories, verifies the
+archive again in a private sibling directory and requests `RESTORE` before
+swapping directories atomically. `--yes` skips only the prompt. The previous
+directory stays in `config-before-restore-*`; protect it as sensitive data.
+The launcher checks that Docker sees the new directory before reporting
+success. If that check fails after the swap, keep the service stopped and
+inspect both directories and the Docker bind mount before starting the node.
+The CLI leaves the service stopped. Never run both copies of a node.
+
+**A previous backup can reactivate revoked peers.** Keep public UDP and
+management access restricted while validating the restored node. Recreate
+the container with the intended image, check identity and peer history, and
+reapply any revocations since the backup before reopening access.
+
+```bash
+docker compose up -d --no-build --force-recreate app
+./wireguard-api doctor
+```
+
+Verify readiness, a fresh client handshake, DNS and tunneled traffic as in
+[checkpoint recovery](#restore-and-verify-a-checkpoint).
+
+### Diagnose the node
+
+`./wireguard-api doctor` checks settings, file permissions, database and PSKs,
+server identity, live interface address, MTU, listener, forwarding, egress,
+NAT and both MSS rules. It inspects the running container's network namespace
+without applying repairs. With the service stopped it checks storage and
+settings and reports `network.offline`. Use `./wireguard-api doctor --json`
+for a map of check names to statuses. Exit codes: `0` healthy, `1` warnings,
+`2` failed checks or command errors.
 
 ## Upgrading an existing deployment
 
@@ -1347,7 +1455,10 @@ storage, without privileged networking.
   `legacy.py`: strict, non-destructive JSON migration validation.
 - `wireguard.py`: typed WireGuard adapter; `bootstrap.py`: container identity,
   interface, IPv4 forwarding, and NAT. Both use `commands.py` for subprocess
-  timeouts. `service_run` runs bootstrap before the single-worker application.
+  timeouts. `service_run` selects `api:create_node` for container bootstrap.
+- `cli.py`, `restore.py`: local Compose launcher and atomic directory exchange.
+  `admin.py`, `backup.py`, `backup_crypto.py`, `doctor.py`: in-image worker,
+  encrypted checkpoint creation, verification and read-only inspection.
 - `networking.py`: shared interface name and IPv4 client address validation.
   `Settings.pool_capacity` counts usable client addresses.
 - `settings.py`, `models.py`, `errors.py`, `keys.py`, and `configuration.py`:
@@ -1422,8 +1533,8 @@ path, not byte-for-byte identity with the published amd64 artifact.
 `scripts/smoke_lifecycle.py` checks working legacy-client DNS/HTTP/NAT before and
 after upgrade, server identity, migration, durable pending create/delete recovery
 after SIGKILL with an uncommitted SQLite transaction, per-peer usage recovery,
-same-image recreation, offline tar backup/restore into a new volume (bytes,
-modes and ownership),
+same-image recreation, live diagnostics, encrypted online backup and recovery,
+offline tar backup/restore into a new volume (bytes, modes and ownership),
 read-only/corrupt/incompatible-schema rejection and recovery, and rollback plus
 re-upgrade from the pre-upgrade checkpoint. It verifies a fresh handshake with
 the old client during PSK preparation and with its updated profile after

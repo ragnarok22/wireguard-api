@@ -28,6 +28,9 @@ target-version = "py314"
 [tool.ruff.per-file-target-version]
 # The smoke runner uses the CI host's Python, not the container's interpreter.
 "scripts/*.py" = "py310"
+"cli.py" = "py310"
+"restore.py" = "py310"
+"storage_lock.py" = "py310"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
@@ -59,7 +62,7 @@ source = [
     "legacy", "settings", "models", "service", "errors", "keys", "configuration",
     "version", "bootstrap", "scripts.release_metadata",
     "stats", "cgroups", "system_info", "telemetry", "psk", "network_metrics",
-    "networking", "commands",
+    "networking", "commands", "admin", "backup", "backup_crypto", "restore", "doctor", "cli",
 ]
 
 [tool.coverage.report]

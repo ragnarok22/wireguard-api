@@ -20,7 +20,7 @@ def validate_key(value: str) -> str:
     return value
 
 
-def read_private_text(path: Path, limit: int) -> str:
+def read_private_text(path: Path, limit: int, *, repair: bool = True) -> str:
     # Do not follow symlinks or permit device/FIFO reads. Repair old permissions
     # through the same descriptor used for reading, without a path-based race.
     descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -28,12 +28,13 @@ def read_private_text(path: Path, limit: int) -> str:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
             raise ValueError("Invalid private file")
-        os.fchmod(stream.fileno(), 0o600)
+        if repair:
+            os.fchmod(stream.fileno(), 0o600)
         return stream.read(limit)
 
 
-def read_private(path: Path) -> str:
-    return validate_key(read_private_text(path, 128).strip())
+def read_private(path: Path, *, repair: bool = True) -> str:
+    return validate_key(read_private_text(path, 128, repair=repair).strip())
 
 
 @contextmanager

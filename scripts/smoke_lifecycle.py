@@ -94,13 +94,20 @@ class LifecycleSmoke(DockerSmoke):
             f'{{{{(index .NetworkSettings.Networks "{network}").IPAddress}}}}',
         )
 
-    def helper(self, volume: str, *args: str, readonly: bool = False) -> str:
+    def helper(
+        self,
+        volume: str,
+        *args: str,
+        readonly: bool = False,
+        input_text: str | None = None,
+    ) -> str:
         mount = f"type=volume,source={volume},target=/source"
         if readonly:
             mount += ",readonly"
         return self.command(
             "run",
             "--rm",
+            "-i",
             "--name",
             f"{self.name}-helper",
             "--network",
@@ -115,6 +122,42 @@ class LifecycleSmoke(DockerSmoke):
             args[0],
             self.candidate,
             *args[1:],
+            input_text=input_text,
+        )
+
+    def online_backup(self) -> None:
+        status = self.command(
+            "exec",
+            self.server,
+            "python",
+            "-c",
+            "from admin import main; raise SystemExit(main('doctor'))",
+        )
+        checks = json.loads(status)
+        assert checks["nat.masquerade"] == checks["wireguard.interface"] == "ok"
+        assert "error" not in checks.values()
+        self.password = uuid.uuid4().hex
+        self.helper(
+            self.original,
+            "python",
+            "-c",
+            "from pathlib import Path; from admin import run; import os; "
+            "os.environ.update(WG_INTERFACE='wg0', WG_SERVER_ADDRESS='10.13.13.1/24'); "
+            "os.umask(0o077); run('backup', Path('/source'), "
+            "Path('/backup/live.tar.enc'), Path('/tmp'))",
+            input_text=self.password,
+            readonly=True,
+        )
+        assert self.request("/readyz")[0] == 200
+        self.helper(
+            self.original,
+            "python",
+            "-c",
+            "from pathlib import Path; from admin import run; "
+            "run('verify', Path('/source'), Path('/backup/live.tar.enc'), "
+            "Path('/tmp'))",
+            input_text=self.password,
+            readonly=True,
         )
 
     def snapshot(self, volume: str) -> dict:
@@ -527,8 +570,11 @@ class LifecycleSmoke(DockerSmoke):
         self.stop()
         self.start(self.candidate, self.original)
         self.verify_candidate(expected)
+        self.stage = "live diagnostics and encrypted backup"
+        self.online_backup()
         self.configure_client(reconnect=True)
         self.stop()
+        self.stage = "offline full-directory backup and restore"
         candidate_snapshot = self.backup(self.original, "candidate.tar")
         self.restore(self.restored, "candidate.tar", candidate_snapshot)
         self.start(self.candidate, self.restored)
@@ -605,7 +651,18 @@ class LifecycleSmoke(DockerSmoke):
         assert self.snapshot(self.restored) == damaged, (
             "Corrupted database must not be silently reset"
         )
-        self.restore(self.recovery, "candidate.tar", candidate_snapshot)
+        self.stage = "restore encrypted live snapshot into an empty volume"
+        assert self.snapshot(self.recovery) == {}
+        self.helper(
+            self.recovery,
+            "python",
+            "-c",
+            "from pathlib import Path; from admin import run; import os; "
+            "os.environ.update(WG_INTERFACE='wg0', WG_SERVER_ADDRESS='10.13.13.1/24'); "
+            "run('restore', Path('/source'), Path('/backup/live.tar.enc'), "
+            "Path('/source'))",
+            input_text=self.password,
+        )
         self.start(self.candidate, self.recovery)
         self.verify_candidate(expected)
         self.configure_client(reconnect=True)

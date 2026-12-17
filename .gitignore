@@ -125,6 +125,10 @@ venv.bak/
 .idea/
 
 config/
+config-before-restore-*/
+backups/
+*.tar.enc
+.backup-*
 
 # Node secrets and credential-bearing files from the provisioning examples
 psk_master.key

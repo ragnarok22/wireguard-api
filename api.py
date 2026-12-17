@@ -12,6 +12,7 @@ from prometheus_client import CONTENT_TYPE_LATEST
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
 
+from bootstrap import bootstrap
 from errors import ControlPlaneError
 from health import ReadinessStatus, readiness
 from metrics import Metrics, MetricsMiddleware
@@ -20,6 +21,7 @@ from routes import build_router
 from service import PeerService
 from settings import Settings
 from storage import Store
+from storage_lock import directory_lock
 from telemetry import Telemetry
 from version import VERSION
 from wireguard import WireGuard
@@ -40,10 +42,17 @@ async def reconciliation_loop(service: PeerService, stop: asyncio.Event) -> None
                 logger.warning("WireGuard reconciliation will be retried")
 
 
+def create_node() -> FastAPI:
+    """Container entry point; direct ASGI users supply an existing interface."""
+    return create_app(bootstrap_network=True)
+
+
 def create_app(
     settings: Settings | None = None,
     service: PeerService | None = None,
     telemetry: Telemetry | None = None,
+    *,
+    bootstrap_network: bool = False,
 ) -> FastAPI:
     configured = settings or (
         service.settings if service is not None else Settings.load()
@@ -65,6 +74,15 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
+        configured.data_dir.mkdir(parents=True, exist_ok=True)
+        with directory_lock(configured.data_dir):
+            if bootstrap_network:
+                await run_in_threadpool(bootstrap, configured)
+            async with running():
+                yield
+
+    @asynccontextmanager
+    async def running() -> AsyncGenerator[None]:
         await run_in_threadpool(node.initialize)
         await run_in_threadpool(sampler.sample_system)
         await run_in_threadpool(sampler.sample_vpn)

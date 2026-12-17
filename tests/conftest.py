@@ -1,14 +1,17 @@
 """Shared WireGuard simulator and fixtures backed by real durable storage."""
 
 import base64
+import json
 from collections.abc import Callable
 from pathlib import Path
 
 import pytest
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from httpx2 import Response
 from pydantic import SecretStr
 
 from errors import WireGuardError
+from keys import publish_private
 from psk import psk_digest
 from service import PeerService
 from settings import Settings
@@ -114,3 +117,21 @@ def http_node(tmp_path: Path, http_kernel: FakeWireGuard) -> PeerService:
     )
     node.initialize()
     return node
+
+
+@pytest.fixture
+def node_dir(tmp_path: Path) -> Path:
+    root = tmp_path / "config"
+    root.mkdir(mode=0o700)
+    private = X25519PrivateKey.generate()
+    public = base64.b64encode(private.public_key().public_bytes_raw()).decode()
+    publish_private(
+        root / "server_private.key",
+        base64.b64encode(private.private_bytes_raw()).decode(),
+    )
+    binding = {"interface": "wg0", "server_address": "10.13.13.1/24"}
+    publish_private(
+        root / "bootstrap.json", json.dumps({**binding, "server_public_key": public})
+    )
+    Store(root / "peers.sqlite3", **binding).initialize()
+    return root

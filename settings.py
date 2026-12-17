@@ -2,6 +2,7 @@
 
 import os
 import re
+from collections.abc import Mapping
 from ipaddress import IPv4Address, IPv4Interface
 from pathlib import Path
 from typing import Annotated, Self
@@ -30,15 +31,29 @@ def interface_name(value: str) -> str:
 InterfaceName = Annotated[str, AfterValidator(interface_name)]
 
 
-class Settings(BaseModel):
+class NodeBinding(BaseModel):
     model_config = ConfigDict(
         frozen=True, extra="forbid", allow_inf_nan=False, hide_input_in_errors=True
     )
 
-    api_token: SecretStr
-    server_endpoint: str
     interface: InterfaceName = "wg0"
     server_address: IPv4Interface = IPv4Interface("10.13.13.1/24")
+
+    @field_validator("server_address")
+    @classmethod
+    def valid_network(cls, value: IPv4Interface) -> IPv4Interface:
+        network = value.network
+        if network.prefixlen < 16 or value.ip in (
+            network.network_address,
+            network.broadcast_address,
+        ):
+            raise ValueError("Expected a usable server address in an IPv4 /16–/30 pool")
+        return value
+
+
+class Settings(NodeBinding):
+    api_token: SecretStr
+    server_endpoint: str
     listen_port: int = Field(default=51820, ge=1, le=65535)
     mtu: Mtu = 1420
     client_mtu: Mtu | None = None
@@ -72,17 +87,6 @@ class Settings(BaseModel):
             return None
         return value
 
-    @field_validator("server_address")
-    @classmethod
-    def valid_network(cls, value: IPv4Interface) -> IPv4Interface:
-        network = value.network
-        if network.prefixlen < 16 or value.ip in (
-            network.network_address,
-            network.broadcast_address,
-        ):
-            raise ValueError("Expected a usable server address in an IPv4 /16–/30 pool")
-        return value
-
     @field_validator("server_endpoint")
     @classmethod
     def valid_endpoint(cls, value: str) -> str:
@@ -113,6 +117,10 @@ class Settings(BaseModel):
     @classmethod
     def load(cls) -> Self:
         load_dotenv()
+        return cls.from_environment(os.environ)
+
+    @classmethod
+    def from_environment(cls, environment: Mapping[str, str]) -> Self:
         names = {
             "api_token": "API_TOKEN",
             "server_endpoint": "SERVER_ENDPOINT",
@@ -133,8 +141,8 @@ class Settings(BaseModel):
         }
         return cls.model_validate(
             {
-                field: os.environ[name]
+                field: environment[name]
                 for field, name in names.items()
-                if name in os.environ
+                if name in environment
             }
         )

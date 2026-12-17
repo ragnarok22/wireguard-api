@@ -11,7 +11,7 @@ import sqlite3
 import stat
 import time
 from collections.abc import Generator, Iterable
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, closing, contextmanager
 from dataclasses import dataclass, field, fields, replace
 from itertools import batched
 from pathlib import Path
@@ -78,6 +78,7 @@ class OperationRecord:
 
 
 _MISSING_DATABASE = "Peer database missing or empty; restore a complete backup"
+SCHEMA_VERSION = 3
 
 _SCHEMA = (
     """CREATE TABLE metadata (
@@ -234,15 +235,7 @@ class Store:
 
     def _initialize_schema(self, *, initialized: bool) -> None:
         with self._connection(write=True) as connection:
-            tables = {
-                row[0]
-                for row in connection.execute(
-                    """SELECT name FROM sqlite_master WHERE type = 'table'
-                    AND name NOT IN (
-                        'sqlite_stat1', 'sqlite_stat2', 'sqlite_stat3', 'sqlite_stat4'
-                    )"""
-                )
-            }
+            tables = self._tables(connection)
             if not tables:
                 if initialized:
                     raise StorageError(_MISSING_DATABASE)
@@ -267,27 +260,11 @@ class Store:
             if version < 3:
                 connection.execute(_USAGE_SCHEMA)
                 connection.execute("UPDATE metadata SET version = 3")
-            for table, expected in (
-                ("peers", ["id", "public_key", "address", "state", "created_at"]),
-                ("operations", [f.name for f in fields(OperationRecord)]),
-                (
-                    "peer_psks",
-                    ["peer_id", "preparation_id", "status", "digest", "sealed"],
-                ),
-                ("peer_usage", [f.name for f in fields(PeerUsage)] + ["sampled_at"]),
-            ):
-                columns = [
-                    row[1] for row in connection.execute(f"PRAGMA table_info({table})")
-                ]
-                if columns != expected:
-                    raise StorageError("Unrecognized peer storage schema")
+            self._check_columns(connection)
             # Existing v2 stores also need the index used by pending_count().
             connection.execute(_PSK_TRANSITION_INDEX)
             # Fail closed before the first kernel mutation, including staged keys.
-            if connection.execute("SELECT 1 FROM peer_psks LIMIT 1").fetchone():
-                cipher = load_cipher(self._master_path)
-                for row in connection.execute(_KEY_QUERY):
-                    unseal(cipher, *row)
+            self._check_psks(connection, repair=True)
             migrated = connection.execute("SELECT migrated FROM metadata").fetchone()[0]
             if not migrated:
                 if (
@@ -307,7 +284,74 @@ class Store:
                     self._insert_peer(connection, public_key, address, None, None)
                 connection.execute("UPDATE metadata SET migrated = 1")
 
-    def _check_identity(self, connection: sqlite3.Connection, version: int = 3) -> None:
+    @staticmethod
+    def _tables(connection: sqlite3.Connection) -> set[str]:
+        return {
+            row[0]
+            for row in connection.execute(
+                """SELECT name FROM sqlite_master WHERE type = 'table'
+                AND name NOT IN (
+                    'sqlite_stat1', 'sqlite_stat2', 'sqlite_stat3', 'sqlite_stat4'
+                )"""
+            )
+        }
+
+    @staticmethod
+    def _check_columns(connection: sqlite3.Connection) -> None:
+        for table, expected in (
+            ("peers", ["id", "public_key", "address", "state", "created_at"]),
+            ("operations", [f.name for f in fields(OperationRecord)]),
+            ("peer_psks", ["peer_id", "preparation_id", "status", "digest", "sealed"]),
+            ("peer_usage", [f.name for f in fields(PeerUsage)] + ["sampled_at"]),
+        ):
+            columns = [
+                row[1] for row in connection.execute(f"PRAGMA table_info({table})")
+            ]
+            if columns != expected:
+                raise StorageError("Unrecognized peer storage schema")
+
+    def _check_psks(self, connection: sqlite3.Connection, *, repair: bool) -> None:
+        if connection.execute("SELECT 1 FROM peer_psks LIMIT 1").fetchone():
+            cipher = load_cipher(self._master_path, repair=repair)
+            for row in connection.execute(_KEY_QUERY):
+                unseal(cipher, *row)
+
+    @contextmanager
+    def read_only(self) -> Generator[sqlite3.Connection]:
+        """Observe committed pages (including WAL) without creating a database."""
+        if not stat.S_ISREG(self.path.lstat().st_mode):
+            raise StorageError(_MISSING_DATABASE)
+        with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)) as db:
+            db.execute("PRAGMA trusted_schema = OFF")
+            db.execute("BEGIN")
+            yield db
+
+    def inspect(self) -> None:
+        """Validate current storage without running initialization or migration."""
+        if not self._has_marker():
+            raise StorageError("Missing database initialization marker")
+        with self.read_only() as db:
+            if (
+                self._tables(db)
+                != {"metadata", "peers", "operations", "peer_psks", "peer_usage"}
+                or db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type IN ('trigger', 'view')"
+                ).fetchone()
+            ):
+                raise StorageError("Unrecognized peer storage schema")
+            self._check_identity(db)
+            self._check_columns(db)
+            if db.execute("SELECT migrated FROM metadata").fetchone() != (1,):
+                raise StorageError("Incomplete peer database migration")
+            if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)] or (
+                db.execute("PRAGMA foreign_key_check").fetchone()
+            ):
+                raise StorageError("Peer storage integrity check failed")
+            self._check_psks(db, repair=False)
+
+    def _check_identity(
+        self, connection: sqlite3.Connection, version: int = SCHEMA_VERSION
+    ) -> None:
         rows = connection.execute(
             "SELECT version, interface, server_address FROM metadata"
         ).fetchall()

@@ -13,6 +13,10 @@
 coverage.xml
 htmlcov
 config
+config-before-restore-*
+backups
+**/*.tar.enc
+**/.backup-*
 **/psk_master.key
 **/server_private.key
 **/peers.sqlite3*
