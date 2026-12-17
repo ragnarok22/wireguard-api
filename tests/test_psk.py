@@ -218,7 +218,7 @@ def test_drift_detects_wrong_missing_and_unexpected_psks(http_node, http_kernel)
         http_kernel.psks = altered
         assert not http_node.is_ready() and not http_node.get(peer.id).applied
         sample = http_node.stats_sample()
-        stats = aggregate(sample_rates(sample, None), http_node.settings, 0, 1, 180)
+        stats = aggregate(sample_rates(sample, None), http_node.settings)
         assert stats.peers.applied == (0 if plain.public_key in altered else 1)
         http_node.reconcile()
         assert http_node.is_ready() and http_kernel.psks == expected

@@ -114,7 +114,8 @@ def test_summary_distinguishes_desired_applied_and_unmanaged_peers() -> None:
             "server_address": IPv4Interface("10.0.0.1/24"),
         }
     )
-    result = aggregate(StatsReading(observed, 1, 10, 20), settings, 1, 10.25, 180)
+    summary = aggregate(StatsReading(observed, 1, 10, 20), settings)
+    result = summary.response(1, 10.25, 180)
     assert result.peers.model_dump() == {
         "registered": 5,
         "active": 3,
@@ -134,17 +135,12 @@ def test_summary_distinguishes_desired_applied_and_unmanaged_peers() -> None:
     assert result.pending_operations == 2
     assert result.sample.age_seconds == 0.25
     assert result.uptime_seconds == 9.25
-    assert (
-        aggregate(
-            StatsReading(observed, None, None, None), settings, 20, 9, 1
-        ).handshakes.recent
-        == 1
-    )
+    assert summary.response(20, 9, 1).handshakes.recent == 1
 
 
 def test_empty_summary_has_no_last_handshake(http_node) -> None:
     reading = sample_rates(sample(), None)
-    result = aggregate(reading, http_node.settings, 10, 9, 180)
+    result = aggregate(reading, http_node.settings).response(10, 9, 180)
     assert result.handshakes.latest_at is None
     assert result.peers.registered == 0 and result.peers.observed == 0
     assert result.uptime_seconds == 0 and result.sample.age_seconds == 0

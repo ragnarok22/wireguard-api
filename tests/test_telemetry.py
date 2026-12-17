@@ -4,6 +4,7 @@ import asyncio
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from unittest.mock import Mock
 
 import pytest
@@ -115,6 +116,35 @@ def test_system_response_is_detached_and_age_and_uptime_advance(
     assert telemetry.system().cpu.capacity_cores == 0.5
     monkeypatch.setattr("telemetry.time.monotonic", lambda: observed - 1)
     assert telemetry.system().sample.age_seconds == 0
+
+
+def test_vpn_reads_reuse_totals_but_refresh_window_and_age(
+    telemetry, monkeypatch
+) -> None:
+    node = telemetry.service
+    node.create(PeerCreate(key_mode="generated"), "one")
+    # The simulator's handshake at 123 is exactly 180 seconds old in this sample.
+    sample = replace(node.stats_sample(), sampled_at=303)
+    monkeypatch.setattr(node, "stats_sample", lambda: sample)
+    telemetry.sample_vpn()
+    monkeypatch.setattr(
+        "wireguard.Snapshot.matches",
+        Mock(side_effect=AssertionError("Reads must not recheck peer state")),
+    )
+    monkeypatch.setattr(time, "monotonic", lambda: sample.monotonic_at + 1)
+    first = telemetry.stats(179)
+    assert first.handshakes.recent == 0
+    assert first.sample.age_seconds == pytest.approx(1)
+    first.peers.applied = first.traffic.rx_bytes = first.pool.reserved = 0
+
+    monkeypatch.setattr(time, "monotonic", lambda: sample.monotonic_at + 2)
+    second = telemetry.stats(180)
+    assert second.handshakes.recent == 1
+    assert second.handshakes.window_seconds == 180
+    assert second.sample.age_seconds == pytest.approx(2)
+    assert second.uptime_seconds == pytest.approx(first.uptime_seconds + 1)
+    assert second.peers.applied == second.pool.reserved == 1
+    assert second.traffic.rx_bytes == 100
 
 
 def test_endpoints_read_samples_without_running_collectors(

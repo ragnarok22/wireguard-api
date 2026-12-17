@@ -11,7 +11,7 @@ from starlette.concurrency import run_in_threadpool
 from errors import ControlPlaneError, TelemetryError
 from models import SystemInfo, VpnStats
 from service import PeerService
-from stats import StatsReading, VpnSample, aggregate, sample_rates
+from stats import VpnSummary, aggregate, sample_rates
 from system_info import SystemCollector
 
 logger = logging.getLogger(__name__)
@@ -38,25 +38,27 @@ class Telemetry:
         self._lock = threading.Lock()
         self._vpn_sampling = threading.Lock()
         self._system_sampling = threading.Lock()
-        self._previous: VpnSample | None = None
-        self._vpn: StatsReading | None = None
+        self._vpn: VpnSummary | None = None
         self._system: tuple[SystemInfo, float] | None = None
         self._vpn_error: TelemetryError | None = None
         self._system_error: TelemetryError | None = None
 
     def sample_vpn(self) -> None:
         with self._vpn_sampling:
+            # Only this sampler publishes VPN data. Keep peer scans off the read lock.
+            previous = self._vpn.sample if self._vpn is not None else None
             try:
                 sample = self.service.stats_sample()
+                summary = aggregate(
+                    sample_rates(sample, previous), self.service.settings
+                )
             except Exception as exc:
                 with self._lock:
-                    self._previous = None
                     self._vpn = None
                     self._vpn_error = _failure("VPN", exc)
                 return
             with self._lock:
-                self._vpn = sample_rates(sample, self._previous)
-                self._previous = sample
+                self._vpn = summary
                 self._vpn_error = None
 
     def sample_system(self) -> None:
@@ -75,18 +77,13 @@ class Telemetry:
 
     def stats(self, window_seconds: int = 180) -> VpnStats:
         with self._lock:
-            if self._vpn is None:
+            summary = self._vpn
+            if summary is None:
                 raise self._vpn_error or TelemetryError("VPN statistics are warming up")
-            now = time.monotonic()
-            if now - self._vpn.sample.monotonic_at > self.max_age:
-                raise TelemetryError("VPN statistics sample is stale")
-            return aggregate(
-                self._vpn,
-                self.service.settings,
-                self.service.started_at,
-                now,
-                window_seconds,
-            )
+        now = time.monotonic()
+        if now - summary.sample.monotonic_at > self.max_age:
+            raise TelemetryError("VPN statistics sample is stale")
+        return summary.response(self.service.started_at, now, window_seconds)
 
     def system(self) -> SystemInfo:
         with self._lock:
