@@ -1,9 +1,12 @@
 """Exercise durable service invariants with SQLite and a typed kernel simulator."""
 
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import replace
 from ipaddress import IPv4Address, IPv4Interface
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from conftest import FakeWireGuard
@@ -12,6 +15,7 @@ from conftest import public_key as key
 from pydantic import SecretStr
 
 import service as service_module
+import storage
 from errors import (
     ConflictError,
     InputError,
@@ -227,11 +231,82 @@ def test_reconcile_verifies_pending_creates_in_one_batch(node: PeerService) -> N
         for i in range(2, 22)
     ]
     before = kernel.observations
-    node.reconcile()
+    connect = sqlite3.connect
+    statements = []
+
+    def traced(*args, **kwargs):
+        connection = connect(*args, **kwargs)
+        connection.set_trace_callback(lambda sql: statements.append(sql.split()[0]))
+        return connection
+
+    with (
+        patch.object(sqlite3, "connect", side_effect=traced) as connections,
+        patch.object(storage, "load_cipher", wraps=storage.load_cipher) as loads,
+    ):
+        node.reconcile()
+    assert connections.call_count <= 5
+    assert statements.count("BEGIN") <= 2
+    assert statements.count("SELECT") <= 4
+    assert loads.call_count == 1
     assert kernel.observations - before == 2
     assert len(kernel.events) == len(pending)
     assert all(node.operation(op.id).status == "complete" for _, op in pending)
     assert node.is_ready()
+
+
+@pytest.mark.parametrize("damage", ["sealed", "master"])
+def test_reconcile_never_installs_a_peer_with_an_unverified_psk(
+    node: PeerService, damage: str
+) -> None:
+    kernel = backend(node)
+    revoked = create(node).peer
+    deletion = node.store.request_delete(revoked.id)
+    bad, blocked = node.store.create_peer(key(2), "10.13.13.3", psk=key(20))
+    good, protected = node.store.create_peer(key(3), "10.13.13.4", psk=key(21))
+    plain, unprotected = node.store.create_peer(key(4), "10.13.13.5")
+    if damage == "sealed":
+        with closing(sqlite3.connect(node.store.path)) as db, db:
+            db.execute(
+                "UPDATE peer_psks SET sealed = zeroblob(72) WHERE peer_id = ?",
+                (bad.id,),
+            )
+    else:
+        (node.settings.data_dir / "psk_master.key").unlink()
+    with pytest.raises(StorageError):
+        node.reconcile()
+    assert bad.public_key not in kernel.peers
+    assert node.operation(blocked.id).error == "storage_unavailable"
+    assert node.operation(deletion.id).status == "complete"
+    assert node.operation(unprotected.id).status == "complete"
+    assert plain.public_key in kernel.peers and not node.is_ready()
+    if damage == "sealed":
+        assert node.operation(protected.id).status == "complete"
+        assert kernel.psks[good.public_key] == key(21)
+    else:
+        assert node.operation(protected.id).status == "pending"
+        assert good.public_key not in kernel.peers
+
+
+def test_reconcile_commit_failure_preserves_entire_batch_for_retry(
+    node: PeerService,
+) -> None:
+    kernel = backend(node)
+    peers = [node.store.create_peer(key(i), f"10.13.13.{i}") for i in range(2, 5)]
+    with closing(sqlite3.connect(node.store.path)) as db:
+        db.execute(
+            """CREATE TRIGGER reject_second BEFORE UPDATE OF status ON operations
+               WHEN EXISTS (SELECT 1 FROM operations WHERE status = 'complete')
+               BEGIN SELECT RAISE(ABORT, 'private diagnostic'); END"""
+        )
+        with pytest.raises(StorageError, match="^Peer storage unavailable$"):
+            node.reconcile()
+        assert len(kernel.events) == len(peers)
+        assert node.store.pending_count() == len(peers)
+        assert all(peer.state == "pending" for peer in node.store.list_peers())
+        db.execute("DROP TRIGGER reject_second")
+    kernel.events.clear()
+    node.reconcile()
+    assert not kernel.events and node.is_ready()
 
 
 def test_reconcile_completes_only_verified_changes_in_mixed_batch(

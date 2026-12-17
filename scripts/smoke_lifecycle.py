@@ -546,6 +546,33 @@ class LifecycleSmoke(DockerSmoke):
             "Read-only startup modified storage"
         )
 
+        self.stage = "missing or substituted server key on a recreated interface"
+        key_file = "/source/server_private.key"
+        saved_key = "/source/original.key"
+        self.helper(self.restored, "mv", key_file, saved_key)
+        for substitute in (False, True):
+            if substitute:
+                self.helper(
+                    self.restored,
+                    "sh",
+                    "-ec",
+                    'umask 077; wg genkey > "$1"',
+                    "replacement",
+                    key_file,
+                )
+            damaged = self.snapshot(self.restored)
+            self.start(self.candidate, self.restored, ready=False)
+            self.expect_blocked("Invalid or inaccessible bootstrap identity")
+            assert not self.command("exec", self.server, "wg", "show", "interfaces")
+            self.stop()
+            assert self.snapshot(self.restored) == damaged, "Server identity changed"
+        self.helper(self.restored, "mv", saved_key, key_file)
+        assert self.snapshot(self.restored) == before
+        self.start(self.candidate, self.restored)
+        self.verify_candidate(expected)
+        self.stop()
+        print("Lost and substituted server keys blocked; original identity restored")
+
         self.stage = "incompatible schema rejection"
         self.helper(
             self.restored,

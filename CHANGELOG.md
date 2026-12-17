@@ -10,13 +10,33 @@ All notable changes to this project will be documented in this file.
   totals. Abrupt interface loss can discard unsampled traffic; see the
   [accuracy limits](README.md#persistent-per-peer-statistics) before billing.
 
+### Changed
+- **Client compatibility:** HTTP `409` responses now use specific `code` values
+  in place of `conflict`. Match HTTP status `409` to handle any conflict, or
+  use the [individual codes](README.md#errors) for targeted recovery:
+  - Allocation: `address_pool_exhausted`, `address_already_reserved`,
+    `public_key_already_exists`.
+  - Idempotency: `idempotency_key_mismatch`, `idempotency_peer_revoked`.
+  - PSK changes: `peer_not_active`, `psk_already_prepared`, `psk_already_enabled`,
+    `psk_change_pending`, `psk_preparation_mismatch`.
+- Reconciliation reads required PSKs in batches and commits verified peer
+  operations together to reduce SQLite and master key access.
+
 ### Fixed
+- A missing or substituted server key now blocks container startup on an
+  initialized node, including when the WireGuard interface is recreated.
+- Verified PSK activations and removals complete independently of unrelated
+  peer failures. A committed change awaiting verification returns `202` even
+  if a subsequent storage read fails.
 - Prevented an incomplete restore from reactivating revoked peers through
   `peers.json`. Once `peers.sqlite3.initialized` exists, a missing or empty
   database blocks startup. Restore the complete data directory from a verified
   backup, including the marker.
 
 ### Upgrade and recovery
+- Verify the existing server key against a trusted client profile before
+  upgrading. Bootstrap records its public key in `bootstrap.json` on the
+  first upgrade and checks it on subsequent starts.
 - Startup migrates SQLite v1 and v2 to v3 for usage checkpoints. Stop the
   service and back up the full data directory first. Rollback requires the
   previous image and pre-upgrade backup.

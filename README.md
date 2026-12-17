@@ -236,8 +236,8 @@ Keep the entire data directory across container recreation:
 | `peers.sqlite3` | Sole source of truth for UUID peers, reserved addresses, operation history, idempotency records, and per-peer usage checkpoints. |
 | `peers.sqlite3.initialized` | Records completed SQLite initialization. Keep it with the database to prevent a second legacy import after an incomplete restore. |
 | `peers.sqlite3.lock` | Interprocess lock serializing allocation, persistence, and kernel mutation. |
-| `bootstrap.json` | Pins the interface name and server address/pool to this volume. |
-| `server_private.key` | Server identity; an existing valid key is preserved rather than regenerated. |
+| `bootstrap.json` | Pins the interface name, server address/pool and expected `server_public_key` to this volume. |
+| `server_private.key` | Server identity. Automatic generation is limited to new nodes. Keep the original key with its matching `bootstrap.json`. |
 | `psk_master.key` | Independent AES-256-GCM key, generated on the first PSK creation or preparation. Keep it with the matching database. |
 | `peers.json` | Optional legacy import input; preserved unchanged after migration, never used as a live inventory afterward. |
 
@@ -245,6 +245,12 @@ The database and bootstrap identity files are created with restrictive `0600`
 permissions; existing server-key permissions are repaired to `0600`. Client
 private keys are never persisted. Back up the data directory with the service
 stopped so the database and server identity stay consistent.
+
+Before upgrading a node whose `bootstrap.json` lacks `server_public_key`,
+compare the current server public key with the `[Peer]` public key in a trusted
+client profile. Bootstrap derives the initial value from the existing private
+key. Later starts check that binding even on a newly created interface.
+If the key is missing or differs, restore the matching backup before starting.
 
 SQLite stores authenticated ciphertext bound to each peer's ID and public key.
 The `0600` master key is separate from SQLite, the server key and `API_TOKEN`.
@@ -302,7 +308,8 @@ For a deployment using the old API's `peers.json`:
 1. Stop the old service and back up its entire data directory.
 2. Preserve `server_private.key` from the old bootstrap. If the server key only
    exists in a user configuration, explicitly migrate that identity to this
-   file before starting; otherwise bootstrap creates a new server identity.
+   file before starting. Bootstrap refuses to generate a key for an existing
+   legacy inventory.
 3. Set the required token and real endpoint. Match `WG_INTERFACE` and
    `WG_SERVER_ADDRESS` to the intended existing node identity and client pool.
 4. Validate the entire legacy inventory. Each entry must have a canonical
@@ -788,6 +795,8 @@ For `202`, poll `GET /v1/peers/{peer_id}` from `Location` until `applied` is
 true and `psk_enabled` matches the requested setting. Repeating the same
 activation does not generate a new key. Import the updated profile and verify a
 fresh handshake. The API cannot recover either secret from a later request.
+Each peer's verified change completes independently. `/readyz` can still return
+`503` while another peer has a pending operation or differs from desired state.
 
 To **cancel** a preparation or **disable** an active PSK:
 
@@ -1149,7 +1158,8 @@ handshake plus working DNS and tunneled HTTP traffic.
 2. For `Invalid or inaccessible bootstrap identity`, check the mount and file
    metadata using [storage diagnostics](#storage-failure-or-corruption). Confirm
    the original `server_private.key` is a valid regular file and that
-   `bootstrap.json` matches the intended `WG_INTERFACE`/`WG_SERVER_ADDRESS`.
+   `bootstrap.json` matches the intended `WG_INTERFACE`, `WG_SERVER_ADDRESS`
+   and server public key.
    Restore accidentally changed settings; recover damaged identity files from
    a complete checkpoint. Do not delete them to generate a replacement identity.
 3. Interface type/address/key mismatch means bootstrap found a conflicting node.

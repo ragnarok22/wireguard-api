@@ -15,6 +15,8 @@ from errors import ControlPlaneError
 PRIVATE = base64.b64encode(bytes(range(32))).decode()
 PUBLIC = base64.b64encode(bytes(range(32, 64))).decode()
 OTHER = base64.b64encode(bytes(range(64, 96))).decode()
+BINDING = {"interface": "wgtest", "server_address": "10.77.0.1/24"}
+INVALID_IDENTITY = "^Invalid or inaccessible bootstrap identity$"
 
 
 class Host:
@@ -63,8 +65,8 @@ class Host:
         elif command == ["wg", "genkey"]:
             output = self.generated + "\n"
         elif command == ["wg", "pubkey"]:
-            assert kwargs["input"] == PRIVATE + "\n"
-            output = PUBLIC + "\n"
+            assert kwargs["input"] in (PRIVATE + "\n", OTHER + "\n")
+            output = (PUBLIC if kwargs["input"] == PRIVATE + "\n" else OTHER) + "\n"
         elif command == ["wg", "show", "wgtest", "public-key"]:
             output = self.public_key + "\n"
         elif command[:2] == ["wg", "set"]:
@@ -147,6 +149,158 @@ def test_bootstrap_repairs_without_duplicates_and_preserves_key(setup):
     host.rules.clear()
     bootstrap(settings)
     assert len(host.rules) == 5
+
+
+@pytest.mark.parametrize("damage", ["missing", "replaced"])
+def test_recreated_interface_requires_original_server_key(setup, monkeypatch, damage):
+    settings, _ = setup
+    bootstrap(settings)
+    manifest = settings.data_dir / "bootstrap.json"
+    original = manifest.read_bytes()
+    key = settings.data_dir / "server_private.key"
+    if damage == "missing":
+        key.unlink()
+    else:
+        key.write_text(OTHER + "\n")
+    host = Host()
+    monkeypatch.setattr(subprocess, "run", host.run)
+    with pytest.raises(ControlPlaneError, match=INVALID_IDENTITY) as exc:
+        bootstrap(settings)
+    assert PRIVATE not in str(exc.value) and OTHER not in str(exc.value)
+    assert not host.exists
+    assert not any(cmd == ["wg", "genkey"] for cmd, _ in host.calls)
+    assert manifest.read_bytes() == original
+    assert json.loads(original)["server_public_key"] == PUBLIC
+    if damage == "missing":
+        assert not key.exists()
+    else:
+        assert key.read_text() == OTHER + "\n"
+    key.write_text(PRIVATE + "\n")
+    bootstrap(settings)
+    assert host.public_key == PUBLIC
+
+
+@pytest.mark.parametrize(
+    "artifact",
+    [
+        "peers.sqlite3",
+        "peers.sqlite3.initialized",
+        "peers.sqlite3.lock",
+        "peers.sqlite3-wal",
+        "peers.sqlite3-shm",
+        "peers.sqlite3-journal",
+        "peers.json",
+        "psk_master.key",
+    ],
+)
+def test_partial_node_without_manifest_never_generates_key(setup, artifact):
+    settings, host = setup
+    (settings.data_dir / artifact).touch()
+    with pytest.raises(ControlPlaneError, match=INVALID_IDENTITY):
+        bootstrap(settings)
+    assert not host.calls
+    assert not (settings.data_dir / "server_private.key").exists()
+    assert not (settings.data_dir / "bootstrap.json").exists()
+
+
+@pytest.mark.parametrize("artifact", ["peers.sqlite3", "peers.sqlite3.initialized"])
+def test_missing_sqlite_manifest_cannot_rebind_even_with_legacy_files(setup, artifact):
+    settings, host = setup
+    (settings.data_dir / "peers.json").write_text("{}")
+    (settings.data_dir / "server_private.key").write_text(OTHER + "\n")
+    (settings.data_dir / artifact).touch()
+    with pytest.raises(ControlPlaneError, match=INVALID_IDENTITY):
+        bootstrap(settings)
+    assert not host.calls
+    assert not (settings.data_dir / "bootstrap.json").exists()
+
+
+def test_old_manifest_without_key_is_not_a_new_node(setup):
+    settings, host = setup
+    manifest = settings.data_dir / "bootstrap.json"
+    manifest.write_text(json.dumps(BINDING))
+    with pytest.raises(ControlPlaneError, match=INVALID_IDENTITY):
+        bootstrap(settings)
+    assert not host.calls
+    assert json.loads(manifest.read_text()) == BINDING
+    assert not (settings.data_dir / "server_private.key").exists()
+
+
+@pytest.mark.parametrize("sqlite", [False, True])
+def test_upgrade_pins_the_existing_server_key_once(setup, sqlite):
+    settings, host = setup
+    key = settings.data_dir / "server_private.key"
+    key.write_text(PRIVATE + "\n")
+    manifest = settings.data_dir / "bootstrap.json"
+    legacy = settings.data_dir / "peers.json"
+    legacy.write_text("{}\n")
+    old_inode = None
+    if sqlite:
+        (settings.data_dir / "peers.sqlite3").touch()
+        manifest.write_text(json.dumps(BINDING) + "\n")
+        old_inode = manifest.stat().st_ino
+
+    bootstrap(settings)
+    assert json.loads(manifest.read_text()) == {**BINDING, "server_public_key": PUBLIC}
+    assert manifest.stat().st_mode & 0o777 == 0o600
+    inode = manifest.stat().st_ino
+    if old_inode is not None:
+        assert inode != old_inode
+    bootstrap(settings)
+    assert manifest.stat().st_ino == inode
+    assert legacy.read_text() == "{}\n"
+    assert key.read_text() == PRIVATE + "\n"
+    assert not any(cmd == ["wg", "genkey"] for cmd, _ in host.calls)
+
+
+@pytest.mark.parametrize("change", ["create", "upgrade", "replace_key"])
+def test_manifest_publication_never_overwrites_concurrent_changes(
+    setup, monkeypatch, change
+):
+    settings, host = setup
+    key = settings.data_dir / "server_private.key"
+    key.write_text(PRIVATE + "\n")
+    manifest = settings.data_dir / "bootstrap.json"
+    if change != "create":
+        manifest.write_text(json.dumps(BINDING))
+    competing = {**BINDING, "server_public_key": OTHER}
+    fsync = os.fsync
+
+    def race(descriptor):
+        fsync(descriptor)
+        if change == "replace_key":
+            key.write_text(OTHER + "\n")
+        else:
+            manifest.write_text(json.dumps(competing))
+
+    monkeypatch.setattr(os, "fsync", race)
+    with pytest.raises(ControlPlaneError, match=INVALID_IDENTITY):
+        bootstrap(settings)
+    if change == "replace_key":
+        assert json.loads(manifest.read_text()) == BINDING
+        assert key.read_text() == OTHER + "\n"
+    else:
+        assert json.loads(manifest.read_text()) == competing
+    assert not list(settings.data_dir.glob(".bootstrap-*"))
+    assert not host.exists
+
+
+@pytest.mark.parametrize("filename", ["bootstrap.json", "server_private.key"])
+def test_restart_rechecks_identity_after_public_key_derivation(setup, filename):
+    settings, host = setup
+    manifest = settings.data_dir / "bootstrap.json"
+    manifest.write_text(json.dumps({**BINDING, "server_public_key": PUBLIC}))
+    (settings.data_dir / "server_private.key").write_text(PRIVATE)
+
+    def change_identity(command):
+        if command == ["wg", "pubkey"]:
+            (settings.data_dir / filename).unlink()
+        return False
+
+    host.fail = change_identity
+    with pytest.raises(ControlPlaneError, match=INVALID_IDENTITY):
+        bootstrap(settings)
+    assert not host.exists
 
 
 def test_mss_clamps_both_syn_directions_and_only_removes_owned_rules(setup):
@@ -350,40 +504,83 @@ def test_key_creation_race_preserves_winning_identity(setup, monkeypatch):
     assert not list(settings.data_dir.glob(".bootstrap-*"))
 
 
+@pytest.mark.parametrize("filename", ["server_private.key", "bootstrap.json"])
 @pytest.mark.parametrize("kind", ["fifo", "symlink"])
-def test_key_file_must_be_regular_and_not_a_symlink(setup, kind):
+def test_identity_files_must_be_regular_and_not_symlinks(setup, filename, kind):
     settings, host = setup
-    path = settings.data_dir / "server_private.key"
+    path = settings.data_dir / filename
+    if filename == "bootstrap.json":
+        (settings.data_dir / "server_private.key").write_text(PRIVATE)
     if kind == "fifo":
         os.mkfifo(path)
     else:
         target = settings.data_dir / "target"
-        target.write_text(PRIVATE)
+        target.write_text(
+            json.dumps(BINDING) if filename == "bootstrap.json" else PRIVATE
+        )
         path.symlink_to(target)
-    with pytest.raises(ControlPlaneError):
+    with pytest.raises(ControlPlaneError, match=INVALID_IDENTITY):
         bootstrap(settings)
     assert not host.calls
 
 
-@pytest.mark.parametrize("stage", ["file", "directory"])
-def test_fsync_failure_is_safe_cleans_temp_and_allows_retry(setup, monkeypatch, stage):
+@pytest.mark.parametrize("command", ["genkey", "pubkey"])
+def test_key_command_failure_during_first_boot_allows_retry(setup, command):
     settings, host = setup
+    host.fail = lambda args: args == ["wg", command]
+    with pytest.raises(ControlPlaneError, match="^Bootstrap command failed$"):
+        bootstrap(settings)
+    key = settings.data_dir / "server_private.key"
+    assert key.exists() == (command == "pubkey")
+    assert not (settings.data_dir / "bootstrap.json").exists()
+    assert not host.exists
+    host.fail = None
+    host.calls.clear()
+    bootstrap(settings)
+    assert any(cmd == ["wg", "genkey"] for cmd, _ in host.calls) == (
+        command == "genkey"
+    )
+    assert host.public_key == PUBLIC
+
+
+@pytest.mark.parametrize("upgrade", [False, True])
+@pytest.mark.parametrize("stage", ["file", "directory"])
+def test_manifest_fsync_failure_is_safe_and_allows_retry(
+    setup, monkeypatch, stage, upgrade
+):
+    settings, host = setup
+    manifest = settings.data_dir / "bootstrap.json"
+    key = settings.data_dir / "server_private.key"
+    if upgrade:
+        manifest.write_text(json.dumps(BINDING))
+        key.write_text(PRIVATE + "\n")
     fsync = os.fsync
 
     def fail(descriptor):
         is_directory = os.fstat(descriptor).st_mode & 0o170000 == 0o040000
-        if is_directory == (stage == "directory"):
+        if host.calls[-1][0] == ["wg", "pubkey"] and is_directory == (
+            stage == "directory"
+        ):
             raise OSError(PRIVATE)
         fsync(descriptor)
 
     monkeypatch.setattr(os, "fsync", fail)
-    with pytest.raises(ControlPlaneError) as error:
+    with pytest.raises(ControlPlaneError, match=INVALID_IDENTITY) as error:
         bootstrap(settings)
     assert PRIVATE not in str(error.value)
-    assert not host.calls
+    assert not host.exists
+    assert key.read_text() == PRIVATE + "\n"
+    if stage == "directory":
+        assert json.loads(manifest.read_text())["server_public_key"] == PUBLIC
+    elif upgrade:
+        assert json.loads(manifest.read_text()) == BINDING
+    else:
+        assert not manifest.exists()
     assert not list(settings.data_dir.glob(".bootstrap-*"))
     monkeypatch.setattr(os, "fsync", fsync)
+    host.calls.clear()
     bootstrap(settings)
+    assert not any(cmd == ["wg", "genkey"] for cmd, _ in host.calls)
     assert host.public_key == PUBLIC
 
 
@@ -432,11 +629,27 @@ def test_private_key_publication_is_private_and_cleans_up_on_failure(
     assert host.public_key == PUBLIC
 
 
-def test_corrupt_identity_manifest_prevents_mutation(setup):
+@pytest.mark.parametrize(
+    "content",
+    [
+        "corrupt",
+        "null",
+        json.dumps(BINDING) + " " * 512,
+        json.dumps({**BINDING, "extra": "value"}),
+        json.dumps({**BINDING, "server_public_key": None}),
+        json.dumps({**BINDING, "server_public_key": "not-a-key"}),
+        json.dumps({**BINDING, "server_public_key": "YQ=="}),
+        '{"interface":"other",' + json.dumps(BINDING)[1:],
+    ],
+)
+def test_corrupt_identity_manifest_prevents_mutation(setup, content):
     settings, host = setup
-    (settings.data_dir / "bootstrap.json").write_text("corrupt")
-    with pytest.raises(ControlPlaneError):
+    (settings.data_dir / "server_private.key").write_text(PRIVATE)
+    manifest = settings.data_dir / "bootstrap.json"
+    manifest.write_text(content)
+    with pytest.raises(ControlPlaneError, match=INVALID_IDENTITY):
         bootstrap(settings)
+    assert manifest.read_text() == content
     assert not host.calls
 
 

@@ -5,6 +5,8 @@ import binascii
 import os
 import stat
 import tempfile
+from collections.abc import Generator
+from contextlib import contextmanager
 from pathlib import Path
 
 
@@ -18,21 +20,25 @@ def validate_key(value: str) -> str:
     return value
 
 
-def read_private(path: Path) -> str:
+def read_private_text(path: Path, limit: int) -> str:
     # Do not follow symlinks or permit device/FIFO reads. Repair old permissions
     # through the same descriptor used for reading, without a path-based race.
     descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(descriptor, "r", encoding="ascii") as stream:
         info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_size > 128:
-            raise ValueError("Invalid key file")
+        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+            raise ValueError("Invalid private file")
         os.fchmod(stream.fileno(), 0o600)
-        return validate_key(stream.read(128).strip())
+        return stream.read(limit)
 
 
-def publish_private(path: Path, content: str) -> None:
-    # Publish a complete, fsynced 0600 file exclusively. A competing creator
-    # wins without replacement; the caller always rereads the winning identity.
+def read_private(path: Path) -> str:
+    return validate_key(read_private_text(path, 128).strip())
+
+
+@contextmanager
+def staged_private(path: Path, content: str) -> Generator[Path]:
+    """Stage a complete 0600 file and sync its directory after publication."""
     with tempfile.NamedTemporaryFile(
         mode="w", encoding="ascii", dir=path.parent, prefix=".bootstrap-", delete=False
     ) as stream:
@@ -42,14 +48,20 @@ def publish_private(path: Path, content: str) -> None:
             stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
-            try:
-                os.link(temporary, path)
-            except FileExistsError:
-                pass
+            yield temporary
             descriptor = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
             try:
                 os.fsync(descriptor)
             finally:
                 os.close(descriptor)
         finally:
-            temporary.unlink()
+            temporary.unlink(missing_ok=True)
+
+
+def publish_private(path: Path, content: str) -> None:
+    # A competing creator wins; the caller rereads the winning identity.
+    with staged_private(path, content) as temporary:
+        try:
+            os.link(temporary, path)
+        except FileExistsError:
+            pass

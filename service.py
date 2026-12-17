@@ -111,13 +111,18 @@ class PeerService:
             raise NotFoundError("Peer not found")
         return peer
 
-    def _write_peer(self, public_key: str, record: PeerRecord | None) -> None:
+    def _write_peer(
+        self,
+        public_key: str,
+        record: PeerRecord | None,
+        psks: dict[str, str] | None = None,
+    ) -> None:
         self._snapshot = None
         if record is None:
             self.backend.remove_peer(public_key)
             return
         self.backend.add_peer(
-            record.public_key, f"{record.address}/32", self.store.peer_psk(record)
+            record.public_key, f"{record.address}/32", self.store.peer_psk(record, psks)
         )
 
     def _view(self, record: PeerRecord, snapshot: Snapshot | None) -> PeerView:
@@ -141,37 +146,27 @@ class PeerService:
             logger.warning("Pending operation could not record its last error")
         return replace(operation, error=code)
 
-    def _finish(
-        self,
-        operation: OperationRecord,
-        peer: PeerRecord | None,
-        snapshot: Snapshot,
-        error: str | None = None,
-    ) -> OperationRecord:
+    @staticmethod
+    def _verified(
+        operation: OperationRecord, peer: PeerRecord | None, snapshot: Snapshot
+    ) -> bool:
         if operation.kind == "create":
-            verified = peer is not None and snapshot.matches(peer)
-        else:
-            verified = operation.public_key not in snapshot.peers
-        if not verified:
-            return self._fail(operation, error or WireGuardError.code)
-        try:
-            self.store.complete_operation(operation.id)
-        except ControlPlaneError as exc:
-            return self._fail(operation, exc.code)
-        return replace(operation, status="complete", error=None)
+            return peer is not None and snapshot.matches(peer)
+        return operation.public_key not in snapshot.peers
 
     def _apply(
-        self, operation: OperationRecord
+        self, operation: OperationRecord, peer: PeerRecord | None = None
     ) -> tuple[OperationRecord, Snapshot | None]:
+        snapshot = None
         try:
-            peer = (
-                self._record(operation.peer_id) if operation.kind == "create" else None
-            )
             self._write_peer(operation.public_key, peer)
             snapshot = self.snapshot(force=True)
-            return self._finish(operation, peer, snapshot), snapshot
+            if not self._verified(operation, peer, snapshot):
+                return self._fail(operation, WireGuardError.code), snapshot
+            self.store.complete_operation(operation.id)
+            return replace(operation, status="complete", error=None), snapshot
         except ControlPlaneError as exc:
-            return self._fail(operation, exc.code), None
+            return self._fail(operation, exc.code), snapshot
         finally:
             self._snapshot = None
 
@@ -196,13 +191,22 @@ class PeerService:
             )
             failures: dict[str, str] = {}
             storage_error: StorageError | None = None
+            try:
+                psks = self.store.peer_psks(
+                    desired[key] for key in changes if key in desired
+                )
+            except StorageError as exc:
+                # Revocations and peers without PSKs can still make progress.
+                storage_error = exc
+                psks = {}
             for key in changes:
                 try:
-                    self._write_peer(key, desired.get(key))
+                    self._write_peer(key, desired.get(key), psks)
                 except ControlPlaneError as exc:
                     failures[key] = exc.code
                     if isinstance(exc, StorageError):
                         storage_error = exc
+            del psks
 
             # A command can fail after taking effect, or succeed without applying.
             # Verify every pending operation against the same final inventory.
@@ -210,13 +214,26 @@ class PeerService:
                 try:
                     snapshot = self.snapshot(force=True)
                 except ControlPlaneError as exc:
-                    for operation in pending:
-                        code = failures.get(operation.public_key, exc.code)
-                        self._fail(operation, code)
+                    errors = {
+                        op.id: failures.get(op.public_key, exc.code) for op in pending
+                    }
+                    self.store.finish_reconciliation([], errors)
                     raise
+            completed = []
+            errors = {}
             for operation in pending:
                 key = operation.public_key
-                self._finish(operation, desired.get(key), snapshot, failures.get(key))
+                if self._verified(operation, desired.get(key), snapshot):
+                    completed.append(operation)
+                else:
+                    errors[operation.id] = failures.get(key, WireGuardError.code)
+            for record in desired.values():
+                if record.psk_pending and snapshot.matches(record):
+                    try:
+                        self.store.confirm_psk(record)
+                    except StorageError as exc:
+                        storage_error = exc
+            self.store.finish_reconciliation(completed, errors)
             if storage_error is not None:
                 raise storage_error
             if changes and (
@@ -224,9 +241,6 @@ class PeerService:
                 or any(not snapshot.matches(record) for record in desired.values())
             ):
                 raise WireGuardError("WireGuard state has not converged")
-            for record in desired.values():
-                if record.psk_pending:
-                    self.store.confirm_psk(record)
             return snapshot
 
     def is_ready(self) -> bool:
@@ -297,7 +311,7 @@ class PeerService:
             peer, operation = self.store.create_peer(
                 public_key, address, request_key, fingerprint, psk
             )
-            operation, snapshot = self._apply(operation)
+            operation, snapshot = self._apply(operation, peer)
             peer = replace(
                 peer, state="active" if operation.status == "complete" else "pending"
             )
@@ -343,8 +357,7 @@ class PeerService:
     def change_psk(self, peer_id: str, preparation_id: UUID | None) -> PeerView:
         with self._mutex, self.store.lock():
             self._active_peer(peer_id)
-            self.store.request_psk(peer_id, preparation_id)
-            peer = self._record(peer_id)
+            peer = self.store.request_psk(peer_id, preparation_id)
             try:
                 snapshot = self.snapshot(force=True)
                 if not snapshot.matches(peer):
@@ -353,8 +366,7 @@ class PeerService:
                     self._write_peer(peer.public_key, peer)
                     snapshot = self.snapshot(force=True)
                 if peer.psk_pending and snapshot.matches(peer):
-                    self.store.confirm_psk(peer)
-                    peer = self._record(peer_id)
+                    peer = self.store.confirm_psk(peer)
                 return self._view(peer, snapshot)
             except ControlPlaneError:
                 # The change is durable. Poll the peer while reconciliation retries.

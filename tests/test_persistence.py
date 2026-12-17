@@ -92,7 +92,6 @@ def test_lifecycle_durable_replay_history_and_pagination(tmp_path):
     assert store.pending_count() == 0
     assert store.get_peer("missing") is None
     assert store.get_operation("missing") is None
-    assert store.latest_operation("missing") is None
     assert store.find_request("missing") is None
     peer, create = store.create_peer(key(), "10.0.0.2/32", "request", "fingerprint")
     other, other_create = store.create_peer(key(2), "10.0.0.3")
@@ -100,7 +99,7 @@ def test_lifecycle_durable_replay_history_and_pagination(tmp_path):
     assert create.fingerprint == "fingerprint"
     assert create.address == peer.address == "10.0.0.2"
     assert store.find_request("request") == create
-    assert store.latest_operation(peer.id) == create
+    assert store.get_operation(create.id) == create
     store.fail_operation(create.id, "kernel unavailable")
     failed = store.get_operation(create.id)
     assert failed.error == "kernel unavailable"
@@ -142,7 +141,6 @@ def test_lifecycle_durable_replay_history_and_pagination(tmp_path):
     assert reopened.get_peer(peer.id) is None
     assert reopened.get_operation(delete.id).status == "complete"
     assert reopened.get_operation(delete.id).error is None
-    assert reopened.latest_operation(peer.id).id == delete.id
     assert reopened.find_request("request").id == create.id
     replacement, _ = reopened.create_peer(key(), "10.0.0.2")
     assert replacement.id != peer.id
@@ -182,16 +180,15 @@ def test_delete_supersedes_pending_create_without_resurrection(
     assert store.list_peers() == []
 
 
-def test_latest_operation_follows_commit_order_after_clock_adjustment(
-    tmp_path, monkeypatch
-):
+def test_delete_supersedes_creation_after_clock_adjustment(tmp_path, monkeypatch):
     store = store_at(tmp_path)
     store.initialize()
     monkeypatch.setattr("storage.time.time", Mock(side_effect=[1000.0, 900.0]))
     peer, create = store.create_peer(key(), "10.0.0.2")
     delete = store.request_delete(peer.id)
     assert delete.created_at < create.created_at
-    assert store.latest_operation(peer.id) == delete
+    assert store.get_operation(create.id).status == "cancelled"
+    assert store.pending_operations() == [delete]
 
 
 @pytest.mark.parametrize(
@@ -281,12 +278,15 @@ def test_migration_is_once_only_and_original_preserved(tmp_path):
     assert all(peer.state == "pending" for peer in peers)
     assert {op.peer_id for op in store.pending_operations()} == {p.id for p in peers}
     assert all(op.kind == "create" for op in store.pending_operations())
-    for peer in peers:
-        store.complete_operation(store.latest_operation(peer.id).id)
-        store.complete_operation(store.request_delete(peer.id).id)
+    deletions = []
+    for operation in store.pending_operations():
+        store.complete_operation(operation.id)
+        deletion = store.request_delete(operation.peer_id)
+        store.complete_operation(deletion.id)
+        deletions.append(deletion.id)
     store_at(tmp_path, legacy_path=legacy).initialize()
     assert store.list_peers() == []
-    assert all(store.latest_operation(p.id).kind == "delete" for p in peers)
+    assert all(store.get_operation(id).status == "complete" for id in deletions)
     assert legacy.read_bytes() == original
     legacy.write_bytes(b"invalid, ignored after successful migration")
     store.initialize()
@@ -782,7 +782,6 @@ def test_failed_delete_request_keeps_original_create_intent(tmp_path, monkeypatc
     assert store.get_peer(peer.id) == peer
     assert store.get_operation(create.id) == pending
     assert store.find_request("request") == pending
-    assert store.latest_operation(peer.id) == pending
     assert store.pending_operations() == [pending]
     delete = store.request_delete(peer.id)
     assert store.get_operation(create.id).status == "cancelled"

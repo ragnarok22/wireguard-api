@@ -10,7 +10,7 @@ from conftest import assert_error, public_key
 from fastapi.testclient import TestClient
 
 from api import create_app
-from errors import ConflictError, StorageError
+from errors import ConflictError, StorageError, WireGuardError
 from models import PeerCreate
 from service import PeerService
 from stats import aggregate, sample_rates
@@ -182,6 +182,152 @@ def test_psk_change_is_durable_when_wireguard_unavailable(http_node, http_kernel
         restarted.reconcile()
         assert restarted.is_ready() and restarted.get(peer.id) == peer
         assert not http_kernel.psks
+
+
+@pytest.mark.parametrize("activate", [True, False])
+def test_verified_psk_change_is_independent_of_failed_deletion(
+    http_node, http_kernel, activate
+):
+    peer = http_node.create(PLAIN if activate else GENERATED, "first").peer
+    other = http_node.create(PLAIN, "other").peer
+    preparation = http_node.prepare_psk(peer.id).preparation_id if activate else None
+    http_kernel.noop_add = True
+    assert not http_node.change_psk(peer.id, preparation).applied
+    http_kernel.fail_remove = True
+    deletion = http_node.delete(other.id)
+    with pytest.raises(WireGuardError):
+        http_node.reconcile()
+    assert http_node.store.pending_count() == 2
+    assert not http_node.get(peer.id).applied
+    http_kernel.noop_add = False
+    with pytest.raises(WireGuardError):
+        http_node.reconcile()
+    assert (peer.public_key in http_kernel.psks) is activate
+    assert http_node.get(peer.id).applied
+    assert http_node.operation(deletion.id).status == "pending"
+    assert http_node.store.pending_count() == 1 and not http_node.is_ready()
+    http_kernel.fail_remove = False
+    http_node.reconcile()
+    assert http_node.is_ready()
+
+
+def test_verified_psk_change_survives_an_unreadable_key_on_another_peer(
+    http_node, http_kernel
+):
+    peer = http_node.create(GENERATED, "first").peer
+    other = http_node.create(PLAIN, "other").peer
+    preparation = http_node.prepare_psk(other.id)
+    store = http_node.store
+    store.request_psk(peer.id, None)
+    store.request_psk(other.id, preparation.preparation_id)
+    with closing(sqlite3.connect(store.path)) as db, db:
+        db.execute(
+            "UPDATE peer_psks SET sealed = zeroblob(72) WHERE peer_id = ?", (other.id,)
+        )
+    with pytest.raises(StorageError):
+        http_node.reconcile()
+    assert http_node.get(peer.id).applied and not http_kernel.psks
+    assert not http_node.get(other.id).applied
+    assert store.pending_count() == 1 and not http_node.is_ready()
+
+
+def test_unconfirmed_psk_does_not_block_other_verified_changes(http_node):
+    for key in ("first", "other"):
+        http_node.create(PLAIN, key)
+    first, other = http_node.store.list_peers()
+    for peer in (first, other):
+        preparation = http_node.prepare_psk(peer.id)
+        http_node.store.request_psk(peer.id, preparation.preparation_id)
+    with closing(sqlite3.connect(http_node.store.path)) as db, db:
+        db.execute(
+            """CREATE TRIGGER ignore_first BEFORE UPDATE OF status ON peer_psks
+               WHEN OLD.peer_id = (SELECT min(peer_id) FROM peer_psks)
+               BEGIN SELECT RAISE(IGNORE); END"""
+        )
+    with pytest.raises(StorageError):
+        http_node.reconcile()
+    assert not http_node.get(first.id).applied and http_node.get(other.id).applied
+    assert http_node.store.pending_count() == 1 and not http_node.is_ready()
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_psk_read_failure_before_commit_rolls_back(
+    http_node, http_kernel, monkeypatch, missing
+):
+    peer = http_node.create(PLAIN, "first").peer
+    preparation = http_node.prepare_psk(peer.id)
+    before = http_node.store.get_peer(peer.id)
+    events = list(http_kernel.events)
+    connect = sqlite3.connect
+
+    class FailedRead(sqlite3.Connection):
+        def execute(self, sql, *args):
+            if self.total_changes and sql.startswith("SELECT"):
+                if missing:
+                    return super().execute("SELECT 1 WHERE 0")
+                raise sqlite3.OperationalError("private diagnostic")
+            return super().execute(sql, *args)
+
+    def fail_after_write(*args, **kwargs):
+        return connect(*args, **kwargs, factory=FailedRead)
+
+    with TestClient(create_app(service=http_node)) as client:
+        with monkeypatch.context() as patch:
+            patch.setattr(sqlite3, "connect", fail_after_write)
+            response = client.put(
+                f"/v1/peers/{peer.id}/psk",
+                headers=AUTH,
+                json={"preparation_id": str(preparation.preparation_id)},
+            )
+        if missing:
+            assert_error(response, 404, "not_found")
+        else:
+            assert_error(response, 503, "storage_unavailable")
+        assert "private diagnostic" not in response.text
+        assert http_node.store.get_peer(peer.id) == before
+        assert http_kernel.events == events and http_node.is_ready()
+        assert http_node.change_psk(peer.id, preparation.preparation_id).applied
+
+
+@pytest.mark.parametrize("activate", [True, False])
+@pytest.mark.parametrize("commit", ["request_psk", "confirm_psk"])
+def test_psk_storage_outage_after_commit_reports_durable_state(
+    http_node, monkeypatch, activate, commit
+):
+    peer = http_node.create(PLAIN if activate else GENERATED, "first").peer
+    path = f"/v1/peers/{peer.id}/psk"
+    if activate:
+        body = {"preparation_id": str(http_node.prepare_psk(peer.id).preparation_id)}
+    persist = getattr(http_node.store, commit)
+
+    def unavailable(*args, **kwargs):
+        raise sqlite3.OperationalError("private diagnostic")
+
+    def commit_then_fail(*args):
+        result = persist(*args)
+        patch.setattr(sqlite3, "connect", unavailable)
+        return result
+
+    with TestClient(create_app(service=http_node)) as client:
+        with monkeypatch.context() as patch:
+            patch.setattr(http_node.store, commit, commit_then_fail)
+            response = (
+                client.put(path, headers=AUTH, json=body)
+                if activate
+                else client.delete(path, headers=AUTH)
+            )
+        assert response.json()["psk_enabled"] is activate
+        assert "private diagnostic" not in response.text
+        if commit == "request_psk":
+            assert response.status_code == 202 and not response.json()["applied"]
+            assert response.headers["Location"] == f"/v1/peers/{peer.id}"
+            assert response.headers["Retry-After"] == "5"
+            assert http_node.store.pending_count() == 1
+            http_node.reconcile()
+        else:
+            assert response.status_code == 200 and response.json()["applied"]
+            assert http_node.store.pending_count() == 0
+        assert http_node.get(peer.id).applied and http_node.is_ready()
 
 
 def test_pending_peer_cannot_prepare_or_activate_and_delete_cleans_keys(

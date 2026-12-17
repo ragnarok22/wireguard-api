@@ -10,9 +10,10 @@ import os
 import sqlite3
 import stat
 import time
-from collections.abc import Generator
+from collections.abc import Generator, Iterable
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field, fields, replace
+from itertools import batched
 from pathlib import Path
 from typing import Literal
 from uuid import UUID, uuid4
@@ -395,10 +396,14 @@ class Store:
                 )
             return [PeerRecord(**dict(row)) for row in rows]
 
+    @staticmethod
+    def _get_peer(connection: sqlite3.Connection, peer_id: str) -> PeerRecord | None:
+        row = connection.execute(_PEER_QUERY + " WHERE p.id = ?", (peer_id,)).fetchone()
+        return None if row is None else PeerRecord(**dict(row))
+
     def get_peer(self, id: str) -> PeerRecord | None:
         with self._connection() as connection:
-            row = connection.execute(_PEER_QUERY + " WHERE p.id = ?", (id,)).fetchone()
-            return None if row is None else PeerRecord(**dict(row))
+            return self._get_peer(connection, id)
 
     def usage_by_peer(self) -> dict[str, PeerUsage]:
         with self._connection() as connection:
@@ -473,15 +478,6 @@ class Store:
             ).fetchone()
             return None if row is None else OperationRecord(**dict(row))
 
-    def latest_operation(self, peer_id: str) -> OperationRecord | None:
-        with self._connection() as connection:
-            row = connection.execute(
-                "SELECT * FROM operations WHERE peer_id = ? "
-                "ORDER BY rowid DESC LIMIT 1",
-                (peer_id,),
-            ).fetchone()
-            return None if row is None else OperationRecord(**dict(row))
-
     def create_peer(
         self,
         public_key: str,
@@ -541,17 +537,46 @@ class Store:
         )
         return digest
 
-    def peer_psk(self, peer: PeerRecord) -> str | None:
+    def peer_psks(self, peers: Iterable[PeerRecord]) -> dict[str, str]:
+        """Return only authenticated keys for peers about to be installed."""
+        required = {peer.id: peer for peer in peers if peer.psk_digest is not None}
+        if not required:
+            return {}
+        cipher = load_cipher(self._master_path)
+        verified: dict[str, str] = {}
+        with self._connection() as connection:
+            # Stay below the SQLite parameter limit even for a full /16 pool.
+            for ids in batched(required, 900, strict=False):
+                placeholders = ",".join("?" for _ in ids)
+                rows = connection.execute(
+                    _KEY_QUERY + f" WHERE k.peer_id IN ({placeholders})"
+                    " AND k.status IN ('enabling', 'enabled')",
+                    ids,
+                )
+                for row in rows:
+                    peer = required[row["id"]]
+                    if (
+                        row["public_key"] != peer.public_key
+                        or row["digest"] != peer.psk_digest
+                    ):
+                        continue
+                    try:
+                        verified[peer.id] = unseal(cipher, *row)
+                    except StorageError:
+                        # Isolate damage. peer_psk refuses to install this peer.
+                        continue
+        return verified
+
+    def peer_psk(
+        self, peer: PeerRecord, verified: dict[str, str] | None = None
+    ) -> str | None:
         if peer.psk_digest is None:
             return None
-        with self._connection() as connection:
-            row = connection.execute(
-                _KEY_QUERY + " WHERE p.id = ? AND k.digest = ?",
-                (peer.id, peer.psk_digest),
-            ).fetchone()
-            if row is None:
-                raise StorageError("Missing desired PSK")
-            return unseal(load_cipher(self._master_path), *row)
+        if verified is None:
+            verified = self.peer_psks([peer])
+        if peer.id not in verified:
+            raise StorageError("Missing or unauthenticated desired PSK")
+        return verified[peer.id]
 
     def prepare_psk(self, peer: PeerRecord, psk: str) -> UUID:
         preparation_id = uuid4()
@@ -559,7 +584,7 @@ class Store:
             self._insert_psk(connection, peer, psk, preparation_id)
         return preparation_id
 
-    def request_psk(self, peer_id: str, preparation_id: UUID | None) -> None:
+    def request_psk(self, peer_id: str, preparation_id: UUID | None) -> PeerRecord:
         """Persist the desired change first. An old activation cannot undo removal."""
         with self._connection(write=True) as connection:
             if preparation_id is not None:
@@ -580,18 +605,30 @@ class Store:
                     "UPDATE peer_psks SET status = 'disabling' WHERE peer_id = ?",
                     (peer_id,),
                 )
+            # Read the desired state before commit so a failed read rolls back intent.
+            peer = self._get_peer(connection, peer_id)
+            if peer is None:
+                raise NotFoundError("Peer not found")
+            return peer
 
-    def confirm_psk(self, peer: PeerRecord) -> None:
+    def confirm_psk(self, peer: PeerRecord) -> PeerRecord:
         with self._connection(write=True) as connection:
             if peer.psk_status == "enabling":
-                connection.execute(
-                    "UPDATE peer_psks SET status = 'enabled' WHERE peer_id = ?",
+                result = connection.execute(
+                    "UPDATE peer_psks SET status = 'enabled' WHERE peer_id = ? "
+                    "AND status = 'enabling' AND digest = ?",
+                    (peer.id, peer.psk_digest),
+                )
+                confirmed = replace(peer, psk_status="enabled")
+            else:
+                result = connection.execute(
+                    "DELETE FROM peer_psks WHERE peer_id = ? AND status = 'disabling'",
                     (peer.id,),
                 )
-            else:
-                connection.execute(
-                    "DELETE FROM peer_psks WHERE peer_id = ?", (peer.id,)
-                )
+                confirmed = replace(peer, psk_status=None)
+            if not result.rowcount:
+                raise StorageError("PSK change could not be confirmed")
+            return confirmed
 
     def request_delete(self, peer_id: str) -> OperationRecord:
         with self._connection(write=True) as connection:
@@ -650,23 +687,41 @@ class Store:
             ).fetchone()
             if row is None:
                 raise NotFoundError("Operation not found")
-            operation = OperationRecord(**dict(row))
-            if operation.status != "pending":
-                return
-            if operation.kind == "create":
-                connection.execute(
-                    "UPDATE peers SET state = 'active' "
-                    "WHERE id = ? AND state = 'pending'",
-                    (operation.peer_id,),
-                )
-            else:
-                connection.execute(
-                    "DELETE FROM peers WHERE id = ? AND state = 'deleting'",
-                    (operation.peer_id,),
-                )
+            self._complete(connection, OperationRecord(**dict(row)))
+
+    @staticmethod
+    def _complete(connection: sqlite3.Connection, operation: OperationRecord) -> None:
+        # A delete may already have cancelled the pending create.
+        changed = connection.execute(
+            "UPDATE operations SET status = 'complete', error = NULL "
+            "WHERE id = ? AND status = 'pending'",
+            (operation.id,),
+        )
+        if not changed.rowcount:
+            return
+        if operation.kind == "create":
             connection.execute(
-                "UPDATE operations SET status = 'complete', error = NULL WHERE id = ?",
-                (id,),
+                "UPDATE peers SET state = 'active' WHERE id = ? AND state = 'pending'",
+                (operation.peer_id,),
+            )
+        else:
+            connection.execute(
+                "DELETE FROM peers WHERE id = ? AND state = 'deleting'",
+                (operation.peer_id,),
+            )
+
+    def finish_reconciliation(
+        self, completed: list[OperationRecord], failures: dict[str, str]
+    ) -> None:
+        """Commit outcomes from one kernel observation in a short transaction."""
+        if not completed and not failures:
+            return
+        with self._connection(write=True) as connection:
+            for operation in completed:
+                self._complete(connection, operation)
+            connection.executemany(
+                "UPDATE operations SET error = ? WHERE id = ? AND status = 'pending'",
+                ((code, op_id) for op_id, code in failures.items()),
             )
 
     def fail_operation(self, id: str, message: str) -> None:

@@ -1,12 +1,21 @@
 """The sole owner of container interface, server identity, and IPv4 forwarding."""
 
+import fcntl
 import json
+import os
 import subprocess
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from commands import run_command
 from errors import ControlPlaneError, WireGuardError
-from keys import publish_private, read_private, validate_key
+from keys import (
+    publish_private,
+    read_private,
+    read_private_text,
+    staged_private,
+    validate_key,
+)
 from networking import is_interface_name
 
 if TYPE_CHECKING:
@@ -48,27 +57,83 @@ class _Commands:
             self.run([*prefix, "-A" if enabled else "-D", chain, *args])
 
 
+def _pinned_key(path: Path, binding: dict[str, str]) -> str | None:
+    """Return None only for the exact pre-pin manifest."""
+
+    def fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError
+        return result
+
+    value = json.loads(read_private_text(path, 512), object_pairs_hook=fields)
+    if value == binding:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError
+    public = value.pop("server_public_key", None)
+    if value != binding or not isinstance(public, str):
+        raise ValueError
+    return validate_key(public)
+
+
+def _load_identity(
+    settings: Settings, commands: _Commands, files: set[str]
+) -> tuple[str, str]:
+    binding = {
+        "interface": settings.interface,
+        "server_address": str(settings.server_address),
+    }
+    manifest = settings.data_dir / "bootstrap.json"
+    key = settings.data_dir / "server_private.key"
+    has_manifest = manifest.name in files
+    if has_manifest:
+        pinned = _pinned_key(manifest, binding)
+    else:
+        pinned = None
+        # SQLite nodes always had a manifest. Only a pre-SQLite volume or a
+        # first boot interrupted after key publication can lack one.
+        if "psk_master.key" in files or any(
+            name.startswith("peers.sqlite3") for name in files
+        ):
+            raise ValueError
+        if key.name not in files and "peers.json" not in files:
+            generated = validate_key(commands.run(["wg", "genkey"]).strip())
+            publish_private(key, generated + "\n")
+
+    private = read_private(key)
+    public = validate_key(commands.run(["wg", "pubkey"], private + "\n").strip())
+    if pinned is None:
+        content = json.dumps({**binding, "server_public_key": public}) + "\n"
+        with staged_private(manifest, content) as temporary:
+            # Recheck the inputs after fsync, immediately before publication.
+            if read_private(key) != private:
+                raise ValueError
+            if has_manifest:
+                if _pinned_key(manifest, binding) is not None:
+                    raise ValueError
+                os.replace(temporary, manifest)
+            else:
+                os.link(temporary, manifest)
+    elif pinned != public:
+        raise ValueError
+    if _pinned_key(manifest, binding) != public or read_private(key) != private:
+        raise ValueError
+    return private, public
+
+
 def _identity(settings: Settings, commands: _Commands) -> tuple[str, str]:
     try:
         settings.data_dir.mkdir(parents=True, exist_ok=True)
-        binding = {
-            "interface": settings.interface,
-            "server_address": str(settings.server_address),
-        }
-        identity_file = settings.data_dir / "bootstrap.json"
-        if not identity_file.exists():
-            publish_private(identity_file, json.dumps(binding) + "\n")
-        if json.loads(identity_file.read_text(encoding="ascii")) != binding:
-            raise ValueError("Bootstrap identity mismatch")
-        path = settings.data_dir / "server_private.key"
+        # The directory stays stable across atomic manifest replacements.
+        directory = os.open(
+            settings.data_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        )
         try:
-            private = read_private(path)
-        except FileNotFoundError:
-            private = validate_key(commands.run(["wg", "genkey"]).strip())
-            publish_private(path, private + "\n")
-            private = read_private(path)
-        public = validate_key(commands.run(["wg", "pubkey"], private + "\n").strip())
-        return private, public
+            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return _load_identity(settings, commands, set(os.listdir(directory)))
+        finally:
+            os.close(directory)
     except OSError, ValueError:
         raise ControlPlaneError("Invalid or inaccessible bootstrap identity") from None
 
@@ -76,7 +141,7 @@ def _identity(settings: Settings, commands: _Commands) -> tuple[str, str]:
 def bootstrap(settings: Settings) -> None:
     """Ensure the configured identity and network, repairing partial startup.
 
-    The volume pins interface/address in bootstrap.json. Intentional migrations
+    The volume pins interface, address and public key. Intentional migrations
     require an explicit volume migration rather than silently rekeying or moving
     an existing control plane. No peer keys or subprocess output enter errors.
     """
