@@ -287,6 +287,36 @@ def test_external_slash_public_key_is_reachable_by_uuid_and_deletable(
     assert_error(client.get(location, headers=AUTH), 404, "not_found")
 
 
+@pytest.mark.parametrize(("initial_status", "replay_status"), [(201, 200), (202, 202)])
+def test_creation_replay_when_wireguard_is_unavailable(
+    client: TestClient,
+    http_kernel: HTTPWireGuard,
+    initial_status: int,
+    replay_status: int,
+) -> None:
+    http_kernel.fail_add = initial_status == 202
+    request = {"key_mode": "generated"}
+    initial = client.post("/v1/peers", headers=CREATE_HEADERS, json=request)
+    assert initial.status_code == initial_status
+    original = initial.json()
+    events = list(http_kernel.events)
+
+    http_kernel.fail_observe = True
+    replay = client.post("/v1/peers", headers=CREATE_HEADERS, json=request)
+    assert replay.status_code == replay_status
+    assert replay.headers["Location"] == initial.headers["Location"]
+    assert replay.headers["Cache-Control"] == "no-store"
+    assert replay.json() == {
+        "peer": original["peer"] | {"applied": False, "observation": None},
+        "operation": original["operation"],
+        "replayed": True,
+        "private_key": None,
+        "client_config": None,
+    }
+    assert http_kernel.events == events
+    assert http_kernel.generated == http_kernel.generated_psks == 1
+
+
 def test_pending_creation_replay_and_recovery(
     client: TestClient,
     http_node: PeerService,

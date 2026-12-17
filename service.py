@@ -203,8 +203,12 @@ class PeerService:
                 record = self.store.get_peer(previous.peer_id)
                 if record is None or record.state == "deleting":
                     raise ConflictError("The original peer has been revoked")
+                try:
+                    snapshot: Snapshot | None = self.snapshot(force=True)
+                except WireGuardError:
+                    snapshot = None
                 return CreateResult(
-                    peer=self._view(record, self.snapshot(force=True)),
+                    peer=self._view(record, snapshot),
                     operation=previous,
                     replayed=True,
                 )

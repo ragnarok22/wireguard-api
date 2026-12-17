@@ -674,6 +674,11 @@ complete or `202` if still pending, with the original peer/operation and
 with a different request returns `409`. Replaying after the original peer has
 been revoked or entered deletion also returns `409`.
 
+If WireGuard is unavailable, the replay still returns the peer and operation
+from SQLite with the same `200` or `202` status rules. In that case,
+`peer.observation` is null and `peer.applied` is false because the current
+interface state could not be verified. A completed operation stays complete.
+
 ```bash
 curl --fail-with-body -X POST "$API_URL/v1/peers" \
   -H "X-API-Token: $API_TOKEN" \
