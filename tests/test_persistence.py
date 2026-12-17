@@ -343,6 +343,26 @@ def test_identity_and_schema_mismatches_rejected(tmp_path, identity):
         store.health_check()
 
 
+def test_reopen_after_analyze_allows_only_sqlite_statistics(tmp_path):
+    store = store_at(tmp_path)
+    store.initialize()
+    peer, operation = store.create_peer(key(), "10.0.0.2")
+    with closing(sqlite3.connect(store.path)) as connection, connection:
+        connection.execute("ANALYZE")
+        assert connection.execute("SELECT 1 FROM sqlite_stat1 LIMIT 1").fetchone()
+
+    reopened = store_at(tmp_path)
+    reopened.initialize()
+    assert reopened.get_peer(peer.id) == peer
+    assert reopened.pending_operations() == [operation]
+
+    with closing(sqlite3.connect(store.path)) as connection, connection:
+        # The underscore in sqlite_stat1 must not match arbitrary characters.
+        connection.execute("CREATE TABLE sqlitexstat1 (id TEXT)")
+    with pytest.raises(StorageError, match="Unrecognized peer storage schema"):
+        reopened.initialize()
+
+
 def test_corrupt_db_and_untracked_schema_rejected(tmp_path):
     store = store_at(tmp_path)
     store.path.write_bytes(b"not a SQLite database")

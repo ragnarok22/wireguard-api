@@ -166,7 +166,10 @@ class Store:
             tables = {
                 row[0]
                 for row in connection.execute(
-                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                    """SELECT name FROM sqlite_master WHERE type = 'table'
+                    AND name NOT IN (
+                        'sqlite_stat1', 'sqlite_stat2', 'sqlite_stat3', 'sqlite_stat4'
+                    )"""
                 )
             }
             if not tables:
