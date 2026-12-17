@@ -4,14 +4,20 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-17
+
 ### Added
 - `GET /v1/peers/{peer_id}/stats` reports persistent traffic totals, rates,
   last handshake and activity for each peer. Confirmed revocation deletes its
   totals. Abrupt interface loss can discard unsampled traffic; see the
   [accuracy limits](README.md#persistent-per-peer-statistics) before billing.
+- The [local CLI](README.md#local-administration) supports encrypted backups
+  of running nodes (`backup`), archive verification (`backup verify`), restore
+  previews (`restore --dry-run`) and read-only diagnostics (`doctor`). Stop
+  the service before running `restore`. It keeps the previous data directory.
 
-### Changed
-- **Client compatibility:** HTTP `409` responses now use specific `code` values
+### Breaking changes
+- HTTP `409` responses now use specific `code` values
   in place of `conflict`. Match HTTP status `409` to handle any conflict, or
   use the [individual codes](README.md#errors) for targeted recovery:
   - Allocation: `address_pool_exhausted`, `address_already_reserved`,
@@ -19,6 +25,10 @@ All notable changes to this project will be documented in this file.
   - Idempotency: `idempotency_key_mismatch`, `idempotency_peer_revoked`.
   - PSK changes: `peer_not_active`, `psk_already_prepared`, `psk_already_enabled`,
     `psk_change_pending`, `psk_preparation_mismatch`.
+- A missing or substituted server key now blocks container startup on an
+  initialized node, including when the WireGuard interface is recreated.
+
+### Changed
 - Reconciliation batches PSK reads, PSK confirmations and verified peer
   operations. Steady-state reconciliation, idle traffic sampling and readiness
   each use one SQLite connection and avoid writes.
@@ -26,6 +36,12 @@ All notable changes to this project will be documented in this file.
   pending operations, PSK transitions and persisted traffic counters.
 
 ### Fixed
+- Retrying peer creation with the original idempotency key returns the stored
+  peer and operation even when WireGuard is unavailable. Credentials are
+  still returned only once.
+- Prometheus scrapes no longer block HTTP request completion.
+- SQLite statistics tables created by `ANALYZE` or `PRAGMA optimize` no
+  longer prevent startup.
 - Management routes authenticate before parsing JSON. Validation errors omit
   unrecognized field names that could contain secrets.
 - Peer creation rejects all-zero public keys and the server's own key.
@@ -38,8 +54,6 @@ All notable changes to this project will be documented in this file.
 - Telemetry drops out-of-range kernel counters and avoids retaining request
   tracebacks across sampling failures. Lifetime byte totals can still exceed
   64 bits.
-- A missing or substituted server key now blocks container startup on an
-  initialized node, including when the WireGuard interface is recreated.
 - Verified PSK activations and removals complete independently of unrelated
   peer failures. A committed change awaiting verification returns `202` even
   if a subsequent storage read fails.
@@ -53,8 +67,11 @@ All notable changes to this project will be documented in this file.
   upgrading. Bootstrap records its public key in `bootstrap.json` on the
   first upgrade and checks it on subsequent starts.
 - Startup migrates SQLite v1 and v2 to v3 for usage checkpoints. Stop the
-  service and back up the full data directory first. Rollback requires the
-  previous image and pre-upgrade backup.
+  service and [back up the full data directory](README.md#consistent-offline-backups)
+  first. Rollback requires the previous image and pre-upgrade backup.
+- Keep the exact image version that created each encrypted backup for
+  verification and restore. After restoring, reapply any later revocations
+  before allowing traffic.
 
 ## [0.10.0] - 2026-12-16
 
