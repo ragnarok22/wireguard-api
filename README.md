@@ -1254,9 +1254,11 @@ storage, without privileged networking.
   exclusive reconciliation; `storage.py`: transactional SQLite inventory and
   operation history; `storage_lock.py`: interprocess coordination;
   `legacy.py`: strict, non-destructive JSON migration validation.
-- `wireguard.py`: bounded typed subprocess adapter; `bootstrap.py`: container
-  identity, interface, IPv4 forwarding, and NAT; `service_run`: bootstrap followed
-  by the single-worker application factory.
+- `wireguard.py`: typed WireGuard adapter; `bootstrap.py`: container identity,
+  interface, IPv4 forwarding, and NAT. Both use `commands.py` for subprocess
+  timeouts. `service_run` runs bootstrap before the single-worker application.
+- `networking.py`: shared interface name and IPv4 client address validation.
+  `Settings.pool_capacity` counts usable client addresses.
 - `settings.py`, `models.py`, `errors.py`, `keys.py`, and `configuration.py`:
   validated settings/contracts, safe errors, canonical keys, and client rendering.
 - `health.py` / `metrics.py` / `network_metrics.py`: readiness, per-application

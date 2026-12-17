@@ -7,11 +7,10 @@ Both images must already be present and use the same native architecture.
 import argparse
 import base64
 import json
-import time
 import uuid
-from collections.abc import Callable
 
-from scripts.smoke_container import TARGET_SCRIPT, DockerCommandError, docker
+from scripts.smoke_container import TARGET_SCRIPT
+from scripts.smoke_helpers import DockerCommandError, DockerSmoke, cleanup_docker
 
 SNAPSHOT_SCRIPT = """
 import hashlib
@@ -33,8 +32,9 @@ print(json.dumps(snapshot))
 """
 
 
-class LifecycleSmoke:
+class LifecycleSmoke(DockerSmoke):
     def __init__(self, candidate: str, previous: str) -> None:
+        super().__init__("Lifecycle test", 600)
         self.candidate, self.previous = candidate, previous
         self.name = f"wireguard-api-lifecycle-{uuid.uuid4().hex[:12]}"
         self.server, self.client, self.target = (
@@ -46,27 +46,7 @@ class LifecycleSmoke:
             for role in ("config", "restored", "recovery", "backups")
         )
         self.token = uuid.uuid4().hex
-        self.deadline = time.monotonic() + 600
         self.stage = "initialization"
-
-    def command(self, *args: str, input_text: str | None = None) -> str:
-        remaining = self.deadline - time.monotonic()
-        if remaining <= 0:
-            raise RuntimeError("Lifecycle test exceeded its 600-second deadline")
-        return docker(*args, input_text=input_text, timeout=min(30, remaining))
-
-    def wait_for(
-        self, predicate: Callable[[], bool], description: str, seconds: float = 60
-    ) -> None:
-        end = min(self.deadline, time.monotonic() + seconds)
-        while time.monotonic() < end:
-            try:
-                if predicate():
-                    return
-            except (DockerCommandError, ValueError):
-                pass
-            time.sleep(0.25)
-        raise RuntimeError(f"Timed out waiting for {description}")
 
     def request(
         self,
@@ -646,7 +626,7 @@ class LifecycleSmoke:
         print("Original client reconnected with a PSK and its retained private key")
 
     def cleanup(self) -> None:
-        for args in (
+        cleanup_docker(
             (
                 "rm",
                 "--force",
@@ -666,11 +646,7 @@ class LifecycleSmoke:
                 self.recovery,
                 self.archives,
             ),
-        ):
-            try:
-                docker(*args, timeout=15)
-            except (DockerCommandError, OSError):
-                pass
+        )
 
 
 def main() -> None:

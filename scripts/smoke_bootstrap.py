@@ -6,10 +6,9 @@ import subprocess
 import sys
 import time
 import uuid
-from collections.abc import Callable
 from pathlib import Path
 
-from scripts.smoke_container import DockerCommandError, docker
+from scripts.smoke_helpers import DockerCommandError, DockerSmoke, cleanup_docker
 
 FAILURE_MARKER = "bootstrap-command-secret-marker"
 
@@ -64,8 +63,9 @@ assert not Path('/tmp/server.key').exists(), 'Leaked legacy temporary key'
 """
 
 
-class BootstrapSmoke:
+class BootstrapSmoke(DockerSmoke):
     def __init__(self, image: str) -> None:
+        super().__init__("Bootstrap smoke", 300)
         self.image = image
         self.name = f"wireguard-api-bootstrap-{uuid.uuid4().hex[:12]}"
         self.server = f"{self.name}-server"
@@ -73,24 +73,6 @@ class BootstrapSmoke:
         self.wrappers = f"{self.name}-wrappers"
         self.volumes: list[str] = []
         self.token = uuid.uuid4().hex
-        self.deadline = time.monotonic() + 300
-
-    def command(self, *args: str, input_text: str | None = None) -> str:
-        remaining = self.deadline - time.monotonic()
-        if remaining <= 0:
-            raise RuntimeError("Bootstrap smoke exceeded its 300-second deadline")
-        return docker(*args, input_text=input_text, timeout=min(30, remaining))
-
-    def wait_for(self, predicate: Callable[[], bool], description: str) -> None:
-        end = min(self.deadline, time.monotonic() + 30)
-        while time.monotonic() < end:
-            try:
-                if predicate():
-                    return
-            except (DockerCommandError, ValueError):
-                pass
-            time.sleep(0.25)
-        raise RuntimeError(f"Timed out waiting for {description}")
 
     def volume(self, suffix: str) -> str:
         name = f"{self.name}-{suffix}"
@@ -175,7 +157,7 @@ class BootstrapSmoke:
         return int(self.command(*args, f"http://127.0.0.1:8008{path}"))
 
     def ready(self) -> None:
-        self.wait_for(lambda: self.request("/readyz") == 200, "default readiness")
+        self.wait_for(lambda: self.request("/readyz") == 200, "default readiness", 30)
         for path in ("/livez", "/metrics"):
             assert self.request(path) == 200, f"Public probe failed: {path}"
         assert self.request("/v1/peers") == 401
@@ -188,7 +170,9 @@ class BootstrapSmoke:
 
     def blocked(self, reason: str) -> None:
         self.wait_for(
-            lambda: reason in self.command("logs", self.server), "bootstrap rejection"
+            lambda: reason in self.command("logs", self.server),
+            "bootstrap rejection",
+            30,
         )
         logs = self.command("logs", self.server)
         assert self.token not in logs, "Startup logs disclosed authentication token"
@@ -361,14 +345,10 @@ class BootstrapSmoke:
                 f"repair and command failures passed: {self.image}"
             )
         finally:
-            for args in [
+            cleanup_docker(
                 ("rm", "--force", self.server, self.helper_name),
                 *(("volume", "rm", volume) for volume in reversed(self.volumes)),
-            ]:
-                try:
-                    docker(*args, timeout=15)
-                except (DockerCommandError, OSError):
-                    pass
+            )
 
 
 if __name__ == "__main__":

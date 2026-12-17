@@ -4,7 +4,7 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
-from conftest import HTTPWireGuard, public_key
+from conftest import FakeWireGuard, public_key
 
 import health
 from errors import StorageError, WireGuardError
@@ -31,7 +31,7 @@ def test_empty_observed_inventory_is_ready(
 
 @pytest.mark.parametrize("failure", ["pending", "unknown", "mismatched"])
 def test_unconverged_inventory_is_not_ready(
-    http_node: PeerService, http_kernel: HTTPWireGuard, failure: str
+    http_node: PeerService, http_kernel: FakeWireGuard, failure: str
 ) -> None:
     http_kernel.fail_add = failure == "pending"
     created = http_node.create(PeerCreate(key_mode="generated"), "health-peer")

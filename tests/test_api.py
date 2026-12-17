@@ -10,7 +10,7 @@ from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
-from conftest import HTTPWireGuard, assert_error, public_key
+from conftest import FakeWireGuard, assert_error, public_key
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -55,7 +55,7 @@ def client(app: FastAPI) -> Iterator[TestClient]:
 @pytest.mark.parametrize("headers,status", [({}, 401), ({"X-API-Token": "wrong"}, 403)])
 def test_management_requires_token_without_mutation(
     client: TestClient,
-    http_kernel: HTTPWireGuard,
+    http_kernel: FakeWireGuard,
     method: str,
     path: str,
     headers: dict[str, str],
@@ -88,7 +88,7 @@ def test_management_requires_token_without_mutation(
 def test_invalid_payload_never_generates_or_mutates(
     client: TestClient,
     http_node: PeerService,
-    http_kernel: HTTPWireGuard,
+    http_kernel: FakeWireGuard,
     payload: dict[str, object],
 ) -> None:
     response = client.post("/v1/peers", headers=CREATE_HEADERS, json=payload)
@@ -102,7 +102,7 @@ def test_invalid_payload_never_generates_or_mutates(
 @pytest.mark.parametrize("query", ["format=config", "format=json", "unknown=secret"])
 def test_obsolete_query_never_generates_keys_or_mutates(
     client: TestClient,
-    http_kernel: HTTPWireGuard,
+    http_kernel: FakeWireGuard,
     query: str,
 ) -> None:
     response = client.post(
@@ -115,7 +115,7 @@ def test_obsolete_query_never_generates_keys_or_mutates(
 @pytest.mark.parametrize("request_key", [None, "submitted secret", "x" * 129])
 def test_idempotency_header_is_required_and_validated_before_mutation(
     client: TestClient,
-    http_kernel: HTTPWireGuard,
+    http_kernel: FakeWireGuard,
     request_key: str | None,
 ) -> None:
     headers = AUTH if request_key is None else AUTH | {"Idempotency-Key": request_key}
@@ -139,7 +139,7 @@ def test_idempotency_header_is_required_and_validated_before_mutation(
 )
 def test_legacy_routes_are_404_without_mutation(
     client: TestClient,
-    http_kernel: HTTPWireGuard,
+    http_kernel: FakeWireGuard,
     method: str,
     path: str,
 ) -> None:
@@ -151,7 +151,7 @@ def test_legacy_routes_are_404_without_mutation(
 def test_generated_creation_defaults_replay_and_one_time_credentials(
     client: TestClient,
     http_node: PeerService,
-    http_kernel: HTTPWireGuard,
+    http_kernel: FakeWireGuard,
 ) -> None:
     created = client.post(
         "/v1/peers", headers=CREATE_HEADERS, json={"key_mode": "generated"}
@@ -225,7 +225,7 @@ def test_generated_creation_defaults_replay_and_one_time_credentials(
 
 
 def test_peer_reservation_conflicts(
-    client: TestClient, http_kernel: HTTPWireGuard
+    client: TestClient, http_kernel: FakeWireGuard
 ) -> None:
     body = {"key_mode": "external", "public_key": public_key(10)}
     created = client.post("/v1/peers", headers=CREATE_HEADERS, json=body)
@@ -244,7 +244,7 @@ def test_peer_reservation_conflicts(
 
 def test_created_response_reuses_verified_observation(
     client: TestClient,
-    http_kernel: HTTPWireGuard,
+    http_kernel: FakeWireGuard,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     snapshot = http_kernel.snapshot
@@ -271,7 +271,7 @@ def test_created_response_reuses_verified_observation(
 
 def test_external_slash_public_key_is_reachable_by_uuid_and_deletable(
     client: TestClient,
-    http_kernel: HTTPWireGuard,
+    http_kernel: FakeWireGuard,
 ) -> None:
     slash_key = public_key(2**256 - 1)
     assert "/" in slash_key
@@ -301,7 +301,7 @@ def test_external_slash_public_key_is_reachable_by_uuid_and_deletable(
 @pytest.mark.parametrize(("initial_status", "replay_status"), [(201, 200), (202, 202)])
 def test_creation_replay_when_wireguard_is_unavailable(
     client: TestClient,
-    http_kernel: HTTPWireGuard,
+    http_kernel: FakeWireGuard,
     initial_status: int,
     replay_status: int,
 ) -> None:
@@ -331,7 +331,7 @@ def test_creation_replay_when_wireguard_is_unavailable(
 def test_pending_creation_replay_and_recovery(
     client: TestClient,
     http_node: PeerService,
-    http_kernel: HTTPWireGuard,
+    http_kernel: FakeWireGuard,
 ) -> None:
     http_kernel.fail_add = True
     response = client.post(
@@ -371,7 +371,7 @@ def test_pending_creation_replay_and_recovery(
 def test_pending_delete_operation_location_and_recovery(
     client: TestClient,
     http_node: PeerService,
-    http_kernel: HTTPWireGuard,
+    http_kernel: FakeWireGuard,
 ) -> None:
     created = client.post(
         "/v1/peers", headers=CREATE_HEADERS, json={"key_mode": "generated"}
@@ -480,7 +480,7 @@ def test_real_failed_observation_returns_ready_503_but_live_200(
 
 def test_metrics_distinguish_observed_zero_from_failed_observation(
     client: TestClient,
-    http_kernel: HTTPWireGuard,
+    http_kernel: FakeWireGuard,
 ) -> None:
     response = client.get("/metrics")
     assert (
@@ -622,7 +622,7 @@ def test_import_does_not_load_settings_or_construct_storage(
 @pytest.mark.parametrize("explicit_settings", [False, True])
 def test_factory_loads_settings_and_initializes_only_during_lifespan(
     http_node: PeerService,
-    http_kernel: HTTPWireGuard,
+    http_kernel: FakeWireGuard,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     explicit_settings: bool,
@@ -660,7 +660,7 @@ def test_bad_storage_fails_startup(
 
 def test_unavailable_startup_retries_in_worker_and_recovers(
     http_node: PeerService,
-    http_kernel: HTTPWireGuard,
+    http_kernel: FakeWireGuard,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     http_node.settings = http_node.settings.model_copy(

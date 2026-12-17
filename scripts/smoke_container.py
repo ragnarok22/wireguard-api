@@ -3,10 +3,13 @@
 import base64
 import json
 import os
-import subprocess
 import sys
-import time
 import uuid
+
+if __package__:
+    from . import smoke_helpers
+else:
+    import smoke_helpers
 
 SERVER_KEY_CHECK = """
 import os
@@ -81,44 +84,14 @@ while True:
 """
 
 
-class DockerCommandError(RuntimeError):
-    """Safe diagnostics without command arguments, credentials, or output."""
-
-
-def docker(*args: str, input_text: str | None = None, timeout: float = 30) -> str:
-    try:
-        result = subprocess.run(
-            ["docker", *args],
-            input=input_text,
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            shell=False,
-        )
-        output = result.stdout + result.stderr if args[0] == "logs" else result.stdout
-        return output.rstrip("\n")
-    except subprocess.CalledProcessError as exc:
-        raise DockerCommandError(
-            f"Docker {args[0]} failed with exit code {exc.returncode}"
-        ) from None
-    except subprocess.TimeoutExpired:
-        raise DockerCommandError(f"Docker {args[0]} timed out") from None
-
-
 def smoke_test(image: str) -> None:
     name = f"wireguard-api-smoke-{uuid.uuid4().hex[:12]}"
     volume, network = f"{name}-config", f"{name}-net"
     egress_network = f"{name}-egress"
     client, target = f"{name}-client", f"{name}-target"
     token = uuid.uuid4().hex
-    deadline = time.monotonic() + 300
-
-    def command(*args: str, input_text: str | None = None) -> str:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise RuntimeError("Smoke test exceeded its 300-second deadline")
-        return docker(*args, input_text=input_text, timeout=min(30, remaining))
+    smoke = smoke_helpers.DockerSmoke("Smoke test", 300)
+    command, wait_for = smoke.command, smoke.wait_for
 
     def request(
         path: str,
@@ -154,17 +127,6 @@ def smoke_test(image: str) -> None:
             )
         content, status = command(*args, f"http://127.0.0.1:8008{path}").rsplit("\n", 1)
         return int(status), content
-
-    def wait_for(predicate, description: str, seconds: float = 60) -> None:
-        end = min(deadline, time.monotonic() + seconds)
-        while time.monotonic() < end:
-            try:
-                if predicate():
-                    return
-            except (DockerCommandError, ValueError):
-                pass
-            time.sleep(0.25)
-        raise RuntimeError(f"Timed out waiting for {description}")
 
     def wait_ready() -> None:
         wait_for(lambda: request("/readyz", auth=None)[0] == 200, "readiness")
@@ -497,7 +459,7 @@ def smoke_test(image: str) -> None:
                     "-c",
                     "wg-quick up /tmp/wgc.conf > /tmp/wg-quick.log 2>&1",
                 )
-            except DockerCommandError:
+            except smoke_helpers.DockerCommandError:
                 details = command("exec", client, "cat", "/tmp/wg-quick.log")
                 for secret in (private_key, public_key, server_key, psk, token):
                     details = details.replace(secret, "<redacted>")
@@ -669,21 +631,17 @@ def smoke_test(image: str) -> None:
         )
     except Exception:
         try:
-            print(docker("logs", name, timeout=10), file=sys.stderr)
-        except (DockerCommandError, OSError):
+            print(smoke_helpers.docker("logs", name, timeout=10), file=sys.stderr)
+        except (smoke_helpers.DockerCommandError, OSError):
             pass
         raise
     finally:
-        for args in (
+        smoke_helpers.cleanup_docker(
             ("rm", "--force", "--volumes", name, client, target),
             ("network", "rm", network),
             ("network", "rm", egress_network),
             ("volume", "rm", volume),
-        ):
-            try:
-                docker(*args, timeout=15)
-            except (DockerCommandError, OSError):
-                pass
+        )
 
 
 if __name__ == "__main__":

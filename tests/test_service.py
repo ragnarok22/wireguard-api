@@ -1,13 +1,14 @@
 """Exercise durable service invariants with SQLite and a typed kernel simulator."""
 
-import base64
-from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from ipaddress import IPv4Address, IPv4Interface
 from pathlib import Path
 
 import pytest
+from conftest import FakeWireGuard
+from conftest import peer_stats as stats
+from conftest import public_key as key
 from pydantic import SecretStr
 
 import service as service_module
@@ -19,78 +20,10 @@ from errors import (
     WireGuardError,
 )
 from models import CreateResult, PeerCreate
-from psk import psk_digest
 from service import PeerService
 from settings import Settings
 from storage import Store
-from wireguard import PeerStats, Snapshot, WireGuard
-
-
-def key(number: int) -> str:
-    return base64.b64encode(number.to_bytes(32, "big")).decode("ascii")
-
-
-def stats(public_key: str, address: str) -> PeerStats:
-    return PeerStats(public_key, (address,), "192.0.2.1:4567", 123, 100, 200, 25)
-
-
-class FakeWireGuard(WireGuard):
-    def __init__(self) -> None:
-        super().__init__()
-        self.peers: dict[str, PeerStats] = {}
-        self.server_key = key(1)
-        self.generated = 0
-        self.generated_psks = 0
-        self.psks: dict[str, bytes] = {}
-        self.observations = 0
-        self.events: list[tuple[str, str]] = []
-        self.fail_observe = False
-        self.fail_add = False
-        self.fail_remove = False
-        self.noop_add = False
-        self.noop_remove = False
-        self.before_add: Callable[[str, str], None] | None = None
-        self.before_remove: Callable[[str], None] | None = None
-        self.after_add: Callable[[], None] | None = None
-
-    def snapshot(self) -> Snapshot:
-        self.observations += 1
-        if self.fail_observe:
-            raise WireGuardError("Private subprocess detail must not be persisted")
-        return Snapshot(self.server_key, dict(self.peers), dict(self.psks))
-
-    def gen_keys(self) -> tuple[str, str]:
-        self.generated += 1
-        return key(1000 + self.generated), key(2000 + self.generated)
-
-    def gen_psk(self) -> str:
-        self.generated_psks += 1
-        return key(3000 + self.generated_psks)
-
-    def add_peer(self, public_key: str, address: str, psk: str | None = None) -> None:
-        self.events.append(("add", public_key))
-        if self.before_add is not None:
-            self.before_add(public_key, address)
-        if self.fail_add:
-            raise WireGuardError("secret-key-and-stderr")
-        if not self.noop_add:
-            self.peers[public_key] = stats(public_key, address)
-            if psk is not None:
-                self.psks[public_key] = psk_digest(psk)
-            else:
-                self.psks.pop(public_key, None)
-        if self.after_add is not None:
-            self.after_add()
-
-    def remove_peer(self, public_key: str) -> None:
-        self.events.append(("remove", public_key))
-        if self.before_remove is not None:
-            self.before_remove(public_key)
-        if self.fail_remove:
-            raise WireGuardError("secret-key-and-stderr")
-        if not self.noop_remove:
-            self.peers.pop(public_key, None)
-            self.psks.pop(public_key, None)
+from wireguard import Snapshot
 
 
 @pytest.fixture
@@ -184,7 +117,7 @@ def test_failed_apply_retains_pending_and_credentials_then_recovers(
     record = node.store.get_peer(result.peer.id)
     assert record is not None and record.state == "pending"
     assert node.operation(result.operation.id).error == "wireguard_unavailable"
-    assert "secret-key" not in result.model_dump_json()
+    assert "Private subprocess" not in result.model_dump_json()
     assert not node.is_ready()
     replay = create(node)
     assert replay.replayed and replay.operation.id == result.operation.id
@@ -311,7 +244,7 @@ def test_reconcile_completes_only_verified_changes_in_mixed_batch(
     _, valid = node.store.create_peer(key(3), "10.13.13.4")
 
     def corrupt_psk() -> None:
-        kernel.psks[wrong.public_key] = psk_digest(key(21))
+        kernel.psks[wrong.public_key] = key(21)
 
     kernel.after_add = corrupt_psk
     kernel.fail_remove = True

@@ -1,6 +1,7 @@
-"""Typed kernel simulator with real durable storage for HTTP/readiness tests."""
+"""Shared WireGuard simulator and fixtures backed by real durable storage."""
 
 import base64
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -26,23 +27,35 @@ def assert_error(response: Response, status: int, code: str) -> None:
     assert isinstance(response.json()["detail"], str)
 
 
-class HTTPWireGuard(WireGuard):
+def peer_stats(public_key: str, address: str) -> PeerStats:
+    return PeerStats(public_key, (address,), "192.0.2.1:4567", 123, 100, 200, 25)
+
+
+class FakeWireGuard(WireGuard):
     def __init__(self) -> None:
         super().__init__()
         self.peers: dict[str, PeerStats] = {}
+        self.server_key = public_key(1)
         self.generated = 0
         self.generated_psks = 0
         self.psks: dict[str, str] = {}
+        self.observations = 0
         self.events: list[tuple[str, str]] = []
         self.fail_observe = False
         self.fail_add = False
         self.fail_remove = False
+        self.noop_add = False
+        self.noop_remove = False
+        self.before_add: Callable[[str, str], None] | None = None
+        self.before_remove: Callable[[str], None] | None = None
+        self.after_add: Callable[[], None] | None = None
 
     def snapshot(self) -> Snapshot:
+        self.observations += 1
         if self.fail_observe:
             raise WireGuardError("WireGuard observation unavailable")
         return Snapshot(
-            public_key(1),
+            self.server_key,
             dict(self.peers),
             {key: psk_digest(value) for key, value in self.psks.items()},
         )
@@ -57,31 +70,37 @@ class HTTPWireGuard(WireGuard):
 
     def add_peer(self, public_key: str, address: str, psk: str | None = None) -> None:
         self.events.append(("add", public_key))
+        if self.before_add is not None:
+            self.before_add(public_key, address)
         if self.fail_add:
             raise WireGuardError("Private subprocess diagnostic")
-        if psk is None:
-            self.psks.pop(public_key, None)
-        else:
-            self.psks[public_key] = psk
-        self.peers[public_key] = PeerStats(
-            public_key, (address,), "192.0.2.1:4567", 123, 100, 200, 25
-        )
+        if not self.noop_add:
+            self.peers[public_key] = peer_stats(public_key, address)
+            if psk is None:
+                self.psks.pop(public_key, None)
+            else:
+                self.psks[public_key] = psk
+        if self.after_add is not None:
+            self.after_add()
 
     def remove_peer(self, public_key: str) -> None:
         self.events.append(("remove", public_key))
+        if self.before_remove is not None:
+            self.before_remove(public_key)
         if self.fail_remove:
             raise WireGuardError("Private subprocess diagnostic")
-        self.peers.pop(public_key, None)
-        self.psks.pop(public_key, None)
+        if not self.noop_remove:
+            self.peers.pop(public_key, None)
+            self.psks.pop(public_key, None)
 
 
 @pytest.fixture
-def http_kernel() -> HTTPWireGuard:
-    return HTTPWireGuard()
+def http_kernel() -> FakeWireGuard:
+    return FakeWireGuard()
 
 
 @pytest.fixture
-def http_node(tmp_path: Path, http_kernel: HTTPWireGuard) -> PeerService:
+def http_node(tmp_path: Path, http_kernel: FakeWireGuard) -> PeerService:
     settings = Settings(
         api_token=SecretStr("test-secret"),
         server_endpoint="node.example.org",
