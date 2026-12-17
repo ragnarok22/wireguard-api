@@ -14,6 +14,7 @@ from errors import (
     ControlPlaneError,
     InputError,
     NotFoundError,
+    StorageError,
     WireGuardError,
 )
 from models import (
@@ -78,8 +79,11 @@ class PeerService:
             raise NotFoundError("Peer not found")
         return peer
 
-    def _install(self, record: PeerRecord) -> None:
+    def _write_peer(self, public_key: str, record: PeerRecord | None) -> None:
         self._snapshot = None
+        if record is None:
+            self.backend.remove_peer(public_key)
+            return
         self.backend.add_peer(
             record.public_key, f"{record.address}/32", self.store.peer_psk(record)
         )
@@ -101,57 +105,95 @@ class PeerService:
             else snapshot.peers.get(record.public_key),
         )
 
+    def _fail(self, operation: OperationRecord, code: str) -> OperationRecord:
+        try:
+            self.store.fail_operation(operation.id, code)
+        except ControlPlaneError:
+            logger.warning("Pending operation could not record its last error")
+        return replace(operation, error=code)
+
+    def _finish(
+        self,
+        operation: OperationRecord,
+        peer: PeerRecord | None,
+        snapshot: Snapshot,
+        error: str | None = None,
+    ) -> OperationRecord:
+        if operation.kind == "create":
+            verified = peer is not None and snapshot.matches(peer)
+        else:
+            verified = operation.public_key not in snapshot.peers
+        if not verified:
+            return self._fail(operation, error or WireGuardError.code)
+        try:
+            self.store.complete_operation(operation.id)
+        except ControlPlaneError as exc:
+            return self._fail(operation, exc.code)
+        return replace(operation, status="complete", error=None)
+
     def _apply(
         self, operation: OperationRecord
     ) -> tuple[OperationRecord, Snapshot | None]:
-        snapshot: Snapshot | None = None
         try:
-            if operation.kind == "create":
-                peer = self._record(operation.peer_id)
-                self._install(peer)
-                snapshot = self.snapshot(force=True)
-                if not snapshot.matches(peer):
-                    raise WireGuardError("Peer application could not be verified")
-            else:
-                self.backend.remove_peer(operation.public_key)
-                snapshot = self.snapshot(force=True)
-                if operation.public_key in snapshot.peers:
-                    raise WireGuardError("Peer revocation could not be verified")
-            self.store.complete_operation(operation.id)
-            return replace(operation, status="complete", error=None), snapshot
+            peer = (
+                self._record(operation.peer_id) if operation.kind == "create" else None
+            )
+            self._write_peer(operation.public_key, peer)
+            snapshot = self.snapshot(force=True)
+            return self._finish(operation, peer, snapshot), snapshot
         except ControlPlaneError as exc:
-            try:
-                self.store.fail_operation(operation.id, exc.code)
-            except ControlPlaneError:
-                logger.warning("Pending operation could not record its last error")
-            return replace(operation, error=exc.code), snapshot
+            return self._fail(operation, exc.code), None
         finally:
             self._snapshot = None
 
-    def reconcile(self) -> None:
+    def reconcile(self) -> Snapshot:
         with self._mutex, self.store.lock():
             # Observe before applying anything: an unknown inventory is never empty.
-            self.snapshot(force=True)
-            for operation in self.store.pending_operations():
-                self._apply(operation)
-            records = self.store.list_peers()
-            desired = {
-                peer.public_key: peer for peer in records if peer.state != "deleting"
-            }
             snapshot = self.snapshot(force=True)
-            for key in snapshot.peers.keys() - desired.keys():
-                self.backend.remove_peer(key)
-            for record in desired.values():
-                if record.state == "active" and not snapshot.matches(record):
-                    self._install(record)
-            final = self.snapshot(force=True)
-            if set(final.peers) != set(desired) or any(
-                not final.matches(record) for record in desired.values()
+            pending = self.store.pending_operations()
+            desired = {
+                peer.public_key: peer
+                for peer in self.store.list_peers()
+                if peer.state != "deleting"
+            }
+            changes = [key for key in snapshot.peers if key not in desired]
+            changes.extend(
+                key for key, peer in desired.items() if not snapshot.matches(peer)
+            )
+            failures: dict[str, str] = {}
+            storage_error: StorageError | None = None
+            for key in changes:
+                try:
+                    self._write_peer(key, desired.get(key))
+                except ControlPlaneError as exc:
+                    failures[key] = exc.code
+                    if isinstance(exc, StorageError):
+                        storage_error = exc
+
+            # A command can fail after taking effect, or succeed without applying.
+            # Verify every pending operation against the same final inventory.
+            if changes:
+                try:
+                    snapshot = self.snapshot(force=True)
+                except ControlPlaneError as exc:
+                    for operation in pending:
+                        code = failures.get(operation.public_key, exc.code)
+                        self._fail(operation, code)
+                    raise
+            for operation in pending:
+                key = operation.public_key
+                self._finish(operation, desired.get(key), snapshot, failures.get(key))
+            if storage_error is not None:
+                raise storage_error
+            if changes and (
+                snapshot.peers.keys() != desired.keys()
+                or any(not snapshot.matches(record) for record in desired.values())
             ):
                 raise WireGuardError("WireGuard state has not converged")
             for record in desired.values():
                 if record.psk_pending:
                     self.store.confirm_psk(record)
+            return snapshot
 
     def is_ready(self) -> bool:
         with self._mutex, self.store.lock():
@@ -213,8 +255,7 @@ class PeerService:
                     replayed=True,
                 )
             # Reconcile exclusivity before allocation; failures cannot free addresses.
-            self.reconcile()
-            server_key = self.snapshot().public_key
+            server_key = self.reconcile().public_key
             address = self._address(request.address)
             private_key = None
             public_key = request.public_key
@@ -271,7 +312,7 @@ class PeerService:
             try:
                 snapshot = self.snapshot(force=True)
                 if not snapshot.matches(peer):
-                    self._install(peer)
+                    self._write_peer(peer.public_key, peer)
                     snapshot = self.snapshot(force=True)
                 if peer.psk_pending and snapshot.matches(peer):
                     self.store.confirm_psk(peer)
@@ -305,13 +346,13 @@ class PeerService:
         return operation
 
     def template(self, peer_id: str) -> str:
-        peer = self.get(peer_id)
+        peer = self._record(peer_id)
         return client_config(
             self.settings,
             peer.address,
             self.snapshot().public_key,
             "<YOUR_PRIVATE_KEY>",
-            "<YOUR_PRESHARED_KEY>" if peer.psk_enabled else None,
+            "<YOUR_PRESHARED_KEY>" if peer.psk_digest is not None else None,
         )
 
     def server(self) -> ServerView:

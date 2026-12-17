@@ -253,6 +253,116 @@ def test_delete_pending_survives_restart_and_never_resurrects(
         create(restarted)
 
 
+@pytest.mark.parametrize("ttl", [1, 0])
+def test_creation_observes_once_before_and_once_after_install(
+    node: PeerService, ttl: int
+) -> None:
+    kernel = backend(node)
+    node.settings = node.settings.model_copy(update={"snapshot_ttl": ttl})
+    before = kernel.observations
+    result = create(node)
+    assert result.peer.applied
+    assert kernel.observations - before == 2
+
+
+def test_template_reads_interface_once_with_cache_disabled(node: PeerService) -> None:
+    kernel = backend(node)
+    node.settings = node.settings.model_copy(update={"snapshot_ttl": 0})
+    peer = create(node).peer
+    before = kernel.observations
+    template = node.template(peer.id)
+    assert f"PublicKey = {kernel.server_key}" in template
+    assert "PresharedKey = <YOUR_PRESHARED_KEY>" in template
+    assert kernel.observations - before == 1
+
+
+def test_converged_reconciliation_takes_one_fresh_snapshot(node: PeerService) -> None:
+    kernel = backend(node)
+    create(node)
+    node.snapshot()
+    before = kernel.observations
+    kernel.events.clear()
+    node.reconcile()
+    assert kernel.observations - before == 1
+    assert not kernel.events
+
+
+def test_reconcile_verifies_pending_creates_in_one_batch(node: PeerService) -> None:
+    kernel = backend(node)
+    pending = [
+        node.store.create_peer(key(i), f"10.13.13.{i}", psk=key(i + 100))
+        for i in range(2, 22)
+    ]
+    before = kernel.observations
+    node.reconcile()
+    assert kernel.observations - before == 2
+    assert len(kernel.events) == len(pending)
+    assert all(node.operation(op.id).status == "complete" for _, op in pending)
+    assert node.is_ready()
+
+
+def test_reconcile_completes_only_verified_changes_in_mixed_batch(
+    node: PeerService,
+) -> None:
+    kernel = backend(node)
+    revoked = create(node).peer
+    deletion = node.store.request_delete(revoked.id)
+    wrong, unverified = node.store.create_peer(key(2), "10.13.13.3", psk=key(20))
+    _, valid = node.store.create_peer(key(3), "10.13.13.4")
+
+    def corrupt_psk() -> None:
+        kernel.psks[wrong.public_key] = psk_digest(key(21))
+
+    kernel.after_add = corrupt_psk
+    kernel.fail_remove = True
+    before = kernel.observations
+    with pytest.raises(WireGuardError):
+        node.reconcile()
+    assert kernel.observations - before == 2
+    assert node.operation(valid.id).status == "complete"
+    for operation in (unverified, deletion):
+        pending = node.operation(operation.id)
+        assert pending.status == "pending" and pending.error == "wireguard_unavailable"
+    assert node.store.get_peer(revoked.id) is not None
+
+    kernel.after_add = None
+    kernel.fail_remove = False
+    kernel.events.clear()
+    node.reconcile()
+    assert sorted(kernel.events) == [
+        ("add", wrong.public_key),
+        ("remove", revoked.public_key),
+    ]
+    assert node.is_ready()
+
+
+def test_reconcile_retries_failed_batch_observation_without_rewriting(
+    node: PeerService,
+) -> None:
+    kernel = backend(node)
+    revoked = create(node).peer
+    deletion = node.store.request_delete(revoked.id)
+    peer, addition = node.store.create_peer(key(2), "10.13.13.3")
+    kernel.after_add = lambda: setattr(kernel, "fail_observe", True)
+    with pytest.raises(WireGuardError):
+        node.reconcile()
+    assert node.operation(addition.id).status == "pending"
+    assert node.operation(deletion.id).status == "pending"
+    with pytest.raises(ConflictError):
+        node._address(IPv4Address(revoked.address))
+
+    kernel.after_add = None
+    kernel.fail_observe = False
+    kernel.events.clear()
+    before = kernel.observations
+    node.reconcile()
+    assert kernel.observations - before == 1
+    assert not kernel.events
+    assert node.get(peer.id).applied
+    assert node.store.get_peer(revoked.id) is None
+    assert node.is_ready()
+
+
 def test_exclusive_reconciliation_removes_unknown_and_repairs_mismatch(
     node: PeerService,
 ) -> None:
