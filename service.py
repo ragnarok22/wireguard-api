@@ -214,7 +214,6 @@ class PeerService:
             )
 
     def _address(self, requested: IPv4Address | None) -> str:
-        reserved = {record.address for record in self.store.list_peers()}
         server = self.settings.server_address
         if requested is not None:
             if requested not in server.network or requested in (
@@ -223,9 +222,10 @@ class PeerService:
                 server.network.broadcast_address,
             ):
                 raise InputError("Address must be a usable client IP inside the pool")
-            if str(requested) in reserved:
+            if self.store.is_address_reserved(str(requested)):
                 raise AddressAlreadyReservedError()
             return str(requested)
+        reserved = self.store.reserved_addresses()
         for address in server.network.hosts():
             if address != server.ip and str(address) not in reserved:
                 return str(address)
@@ -365,7 +365,7 @@ class PeerService:
         )
 
     def server(self) -> ServerView:
-        reserved = len(self.store.list_peers())
+        reserved = self.store.peer_count()
         capacity = self.settings.server_address.network.num_addresses - 3
         return ServerView(
             public_key=self.snapshot().public_key,

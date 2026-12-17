@@ -94,6 +94,9 @@ _PSK_SCHEMA = """CREATE TABLE peer_psks (
     sealed BLOB NOT NULL CHECK(length(sealed) = 72)
 )"""
 
+_PSK_TRANSITION_INDEX = """CREATE INDEX IF NOT EXISTS psk_in_transition
+    ON peer_psks(status, peer_id) WHERE status IN ('enabling','disabling')"""
+
 # Ordinary reads (including telemetry) only need the desired key's digest.
 _PEER_QUERY = """SELECT p.*, k.status AS psk_status,
     CASE WHEN k.status IN ('enabling','enabled') THEN k.digest END AS psk_digest
@@ -210,6 +213,8 @@ class Store:
                 ]
                 if columns != expected:
                     raise StorageError("Unrecognized peer storage schema")
+            # Existing v2 stores also need the index used by pending_count().
+            connection.execute(_PSK_TRANSITION_INDEX)
             # Fail closed before the first kernel mutation, including staged keys.
             if connection.execute("SELECT 1 FROM peer_psks LIMIT 1").fetchone():
                 cipher = load_cipher(self._master_path)
@@ -289,14 +294,34 @@ class Store:
         )
         return peer, operation
 
+    def peer_count(self) -> int:
+        with self._connection() as connection:
+            return int(connection.execute("SELECT count(*) FROM peers").fetchone()[0])
+
+    def reserved_addresses(self) -> set[str]:
+        with self._connection() as connection:
+            return {row[0] for row in connection.execute("SELECT address FROM peers")}
+
+    def is_address_reserved(self, address: str) -> bool:
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT 1 FROM peers WHERE address = ?", (address,)
+            ).fetchone()
+            return row is not None
+
     def list_peers(
         self, limit: int | None = None, after: str | None = None
     ) -> list[PeerRecord]:
+        size = -1 if limit is None else max(0, limit)
         with self._connection() as connection:
-            rows = connection.execute(
-                _PEER_QUERY + " WHERE (? IS NULL OR p.id > ?) ORDER BY p.id LIMIT ?",
-                (after, after, -1 if limit is None else max(0, limit)),
-            )
+            if after is None:
+                rows = connection.execute(
+                    _PEER_QUERY + " ORDER BY p.id LIMIT ?", (size,)
+                )
+            else:
+                rows = connection.execute(
+                    _PEER_QUERY + " WHERE p.id > ? ORDER BY p.id LIMIT ?", (after, size)
+                )
             return [PeerRecord(**dict(row)) for row in rows]
 
     def get_peer(self, id: str) -> PeerRecord | None:

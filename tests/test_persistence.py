@@ -126,9 +126,15 @@ def test_lifecycle_durable_replay_history_and_pagination(tmp_path):
     assert reopened.get_peer(peer.id).state == "deleting"
     reopened.fail_operation(delete.id, "remove failed")
     assert reopened.get_peer(peer.id).state == "deleting"
+    assert reopened.peer_count() == 2
+    assert reopened.reserved_addresses() == {peer.address, other.address}
+    assert reopened.is_address_reserved(peer.address)
     with pytest.raises(ConflictError):
         reopened.create_peer(key(3), "10.0.0.2")
     reopened.complete_operation(delete.id)
+    assert reopened.peer_count() == 1
+    assert reopened.reserved_addresses() == {other.address}
+    assert not reopened.is_address_reserved(peer.address)
     reopened.complete_operation(delete.id)
     reopened.complete_operation(create.id)
     reopened.fail_operation(delete.id, "stale failure")
@@ -208,6 +214,33 @@ def test_unique_reservations_are_atomic(tmp_path, duplicate, code):
     assert exc.value.code == code
     assert store.list_peers() == [peer]
     assert store.pending_operations() == [operation]
+
+
+def test_reopen_adds_partial_index_for_existing_psk_transitions(tmp_path):
+    store = store_at(tmp_path)
+    store.initialize()
+    with closing(sqlite3.connect(store.path)) as connection, connection:
+        connection.execute("DROP INDEX psk_in_transition")
+    enabling, first = store.create_peer(key(), "10.0.0.2")
+    disabling, second = store.create_peer(key(2), "10.0.0.3", psk=key(3))
+    store.complete_operation(first.id)
+    store.complete_operation(second.id)
+    store.request_psk(enabling.id, store.prepare_psk(enabling, key(4)))
+    store.request_psk(disabling.id, None)
+
+    reopened = store_at(tmp_path)
+    reopened.initialize()
+    with closing(sqlite3.connect(store.path)) as connection:
+        assert connection.execute(
+            "SELECT partial FROM pragma_index_list('peer_psks') "
+            "WHERE name = 'psk_in_transition'"
+        ).fetchone() == (1,)
+    assert reopened.pending_count() == 2
+    # Deletion supersedes the PSK transition in the pending count.
+    deletion = reopened.request_delete(disabling.id)
+    assert reopened.pending_count() == 2
+    reopened.complete_operation(deletion.id)
+    assert reopened.pending_count() == 1
 
 
 def test_duplicate_psk_is_a_storage_failure_and_rolls_back_creation(tmp_path):
