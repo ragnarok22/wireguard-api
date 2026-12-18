@@ -679,7 +679,7 @@ OpenAPI documentation is available at `/docs` and `/redoc`, with the schema at
 | `GET` | `/v1/server` | Server public key, endpoint, interface, pool, and capacity/reservation counts. |
 | `GET` | `/v1/stats` | VPN peer counts, handshakes, current traffic counters/rates, pool capacity, and pending operations. |
 | `GET` | `/v1/system` | Current-cgroup CPU/RAM, data-filesystem usage, and runtime information. |
-| `GET` | `/v1/peers?limit=50&after=<UUID>` | Page through desired peers and kernel observations. |
+| `GET` | `/v1/peers?limit=50&after=<UUID>` | [Filter and page through peers](#filter-peers) with their kernel observations. |
 | `POST` | `/v1/peers` | Create a generated-key or external-key peer with `Idempotency-Key`. |
 | `GET` | `/v1/peers/{peer_id}` | Inspect a UUID peer, its state, and whether it is applied. |
 | `PATCH` | `/v1/peers/{peer_id}` | [Edit peer metadata](#peer-metadata) without changing tunnel access. |
@@ -920,6 +920,50 @@ but not its credentials. Revoke that peer, wait for completed revocation, then
 create a replacement with a new idempotency key. If you already know the
 operation ID, poll it directly. Generating another peer without revoking the
 old one leaves an unwanted allocation behind.
+
+### Filter peers
+
+`GET /v1/peers` returns peers in ascending UUID order. Omit the filters to list
+all peers. When you combine filters, a peer must match **all** of them before
+it counts toward `limit`.
+
+| Filter | Match |
+| --- | --- |
+| `name` | Literal substring anywhere in the name, ignoring case with Unicode case folding. `%`, `_` and `\` are ordinary characters. |
+| `external_id` | Exact, case-sensitive integration ID. |
+| `address` | Exact IPv4 address, such as `10.13.13.10`. CIDR and IPv6 are invalid. |
+| `state` | Exact lowercase state: `pending`, `active`, `suspending`, `suspended`, `resuming` or `deleting`. |
+| `psk_enabled` | Lowercase `true` or `false`. Matches the desired setting, including while a change is pending. |
+
+`name` and `external_id` use the same trimming and 1–128 character limits as
+[peer metadata](#peer-metadata). Unset fields cannot match a text filter.
+Invalid filter values return `422` (`invalid_input`). A valid query with no
+matches returns `200` with `{"items":[],"next_cursor":null}`.
+
+For example, find active laptops with a PSK, look up an inventory ID, or
+identify the peer holding an address:
+
+```bash
+curl --fail-with-body "$API_URL/v1/peers?name=laptop&state=active&psk_enabled=true&limit=10" \
+  -H "X-API-Token: $API_TOKEN"
+curl --fail-with-body --get "$API_URL/v1/peers" \
+  -H "X-API-Token: $API_TOKEN" --data-urlencode 'external_id=asset-42'
+curl --fail-with-body "$API_URL/v1/peers?address=10.13.13.10" \
+  -H "X-API-Token: $API_TOKEN"
+```
+
+Use `--data-urlencode` for text containing spaces or special characters.
+For example, `--data-urlencode 'name=50%'` searches for a literal `50%`.
+To continue the laptop search, set `CURSOR` to the last response's non-null
+`next_cursor` and repeat the filters:
+
+```bash
+curl --fail-with-body "$API_URL/v1/peers?name=laptop&state=active&psk_enabled=true&limit=10&after=$CURSOR" \
+  -H "X-API-Token: $API_TOKEN"
+```
+
+`after` excludes the cursor UUID. Pages are stable while the inventory stays
+unchanged. Start again without `after` when changing filters.
 
 ### List, inspect, and build a template
 

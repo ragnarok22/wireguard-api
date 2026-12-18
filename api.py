@@ -16,7 +16,7 @@ from bootstrap import bootstrap
 from errors import ControlPlaneError
 from health import ReadinessStatus, readiness
 from metrics import Metrics, MetricsMiddleware
-from models import ErrorResponse, PeerCreate, PskActivation
+from models import ErrorResponse, PeerCreate, PeerListQuery, PskActivation
 from routes import build_router
 from service import PeerService
 from settings import Settings
@@ -32,7 +32,8 @@ _VALIDATION_FIELDS = {
     "body": PeerCreate.model_fields.keys() | PskActivation.model_fields.keys(),
     "header": {"Idempotency-Key"},
     "path": {"peer_id", "operation_id"},
-    "query": {"limit", "after", "activity_window_seconds", "handshake_window_seconds"},
+    "query": PeerListQuery.model_fields.keys()
+    | {"activity_window_seconds", "handshake_window_seconds"},
 }
 
 

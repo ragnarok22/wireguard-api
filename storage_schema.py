@@ -178,6 +178,11 @@ def upgrade(
         """CREATE INDEX IF NOT EXISTS peer_access ON peers(access_state)
            WHERE access_state IS NOT NULL"""
     )
+    # A state filter can seek straight to the next UUID in that public state.
+    db.execute(
+        """CREATE INDEX IF NOT EXISTS peer_state_id
+           ON peers(coalesce(access_state, state), id)"""
+    )
     db.execute(_PSK_TRANSITION_INDEX)
     if migrated:
         return False

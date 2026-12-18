@@ -28,6 +28,7 @@ from errors import (
 from models import (
     CreateResult,
     PeerCreate,
+    PeerListQuery,
     PeerPage,
     PeerPatch,
     PeerView,
@@ -430,8 +431,17 @@ class PeerService:
     def get(self, peer_id: str) -> PeerView:
         return self._view(self._record(peer_id), self.snapshot())
 
-    def list(self, limit: int, after: str | None) -> PeerPage:
-        records = self.store.list_peers(limit=limit + 1, after=after)
+    def list(self, query: PeerListQuery) -> PeerPage:
+        limit = query.limit
+        records = self.store.list_peers(
+            limit=limit + 1,
+            after=str(query.after) if query.after is not None else None,
+            name=query.name,
+            external_id=query.external_id,
+            address=str(query.address) if query.address is not None else None,
+            state=query.state,
+            psk_enabled=query.psk_enabled,
+        )
         snapshot = self.snapshot()
         return PeerPage(
             items=[self._view(record, snapshot) for record in records[:limit]],

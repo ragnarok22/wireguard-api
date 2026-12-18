@@ -18,7 +18,7 @@ from httpx2 import Response
 
 import api
 from errors import StorageError, WireGuardError
-from models import PeerPage
+from models import PeerListQuery, PeerPage
 from service import PeerService
 from settings import Settings
 from version import VERSION
@@ -782,6 +782,31 @@ def test_openapi_peer_metadata_contract(app: FastAPI) -> None:
     assert set(patch["properties"]) == {"name", "description", "external_id"}
 
 
+def test_openapi_peer_query_matches_public_state_and_metadata(app: FastAPI) -> None:
+    schema = app.openapi()
+    params = schema["paths"]["/v1/peers"]["get"]["parameters"]
+    assert all(p["in"] == "query" and not p["required"] for p in params)
+    query = {p["name"]: p["schema"] for p in params}
+    assert set(query) == {
+        "limit",
+        "after",
+        "name",
+        "external_id",
+        "address",
+        "state",
+        "psk_enabled",
+    }
+    models = schema["components"]["schemas"]
+    state = models["PeerView"]["properties"]["state"]
+    assert query["state"]["anyOf"][0]["enum"] == state["enum"]
+    assert query["psk_enabled"]["anyOf"][0]["type"] == "boolean"
+    assert query["address"]["anyOf"][0]["format"] == "ipv4"
+    for field in ("name", "external_id"):
+        assert (
+            query[field]["anyOf"] == models["PeerCreate"]["properties"][field]["anyOf"]
+        )
+
+
 def test_openapi_conflict_examples_by_operation(app: FastAPI) -> None:
     paths = app.openapi()["paths"]
     psk = "/v1/peers/{peer_id}/psk"
@@ -1099,10 +1124,10 @@ def test_blocked_management_request_does_not_block_liveness(
     started, release = threading.Event(), threading.Event()
     original = http_node.list
 
-    def blocked_list(limit: int, after: str | None) -> PeerPage:
+    def blocked_list(query: PeerListQuery) -> PeerPage:
         started.set()
         assert release.wait(2)
-        return original(limit, after)
+        return original(query)
 
     monkeypatch.setattr(http_node, "list", blocked_list)
     with TestClient(app) as client, ThreadPoolExecutor(max_workers=1) as executor:

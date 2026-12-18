@@ -13,6 +13,9 @@ All notable changes to this project will be documented in this file.
   address reservation, metadata and usage totals survive a suspension.
 - VPN statistics and Prometheus report suspended peers and flag suspended
   keys unexpectedly present in WireGuard.
+- [Filter peers](README.md#filter-peers) on `GET /v1/peers` by `name`,
+  `external_id`, `address`, `state` and `psk_enabled`. All supplied filters
+  apply before UUID pagination.
 
 ### Changed
 - Peer `state` now includes `suspending`, `suspended` and `resuming`.
