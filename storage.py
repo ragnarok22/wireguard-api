@@ -15,7 +15,7 @@ from contextlib import AbstractContextManager, closing, contextmanager
 from dataclasses import astuple, dataclass, field, replace
 from itertools import batched, starmap
 from pathlib import Path
-from typing import Literal
+from typing import Literal, NamedTuple
 from uuid import UUID, uuid4
 
 import storage_schema as schema
@@ -98,6 +98,17 @@ class OperationRecord:
     created_at: float
     request_key: str | None = None
     fingerprint: str | None = None
+
+
+class Inventory(NamedTuple):
+    records: list[PeerRecord]
+    pending: list[OperationRecord]
+
+
+@dataclass(frozen=True, slots=True)
+class PreviousRequest:
+    operation: OperationRecord
+    peer: PeerRecord | None
 
 
 _NO_METADATA = PeerMetadata()
@@ -486,20 +497,26 @@ class Store:
         with self._connection() as db:
             return self._pending_operations(db)
 
-    def reconciliation_state(
-        self,
-    ) -> tuple[list[PeerRecord], list[OperationRecord]]:
+    @classmethod
+    def _inventory(cls, db: sqlite3.Connection) -> Inventory:
+        rows = db.execute(_INVENTORY_QUERY + " WHERE p.state != 'deleting'")
+        return Inventory(list(starmap(PeerRecord, rows)), cls._pending_operations(db))
+
+    def reconciliation_state(self) -> Inventory:
         """Release the read transaction before executing any kernel commands."""
         with self._connection() as db:
-            rows = db.execute(_INVENTORY_QUERY + " WHERE p.state != 'deleting'")
-            return list(starmap(PeerRecord, rows)), self._pending_operations(db)
+            return self._inventory(db)
+
+    @staticmethod
+    def _find_request(db: sqlite3.Connection, key: str) -> OperationRecord | None:
+        row = db.execute(
+            "SELECT * FROM operations WHERE request_key = ?", (key,)
+        ).fetchone()
+        return None if row is None else OperationRecord(*row)
 
     def find_request(self, key: str) -> OperationRecord | None:
-        with self._connection() as connection:
-            row = connection.execute(
-                "SELECT * FROM operations WHERE request_key = ?", (key,)
-            ).fetchone()
-            return None if row is None else OperationRecord(*row)
+        with self._connection() as db:
+            return self._find_request(db, key)
 
     @staticmethod
     def _check_external_id(db: sqlite3.Connection, external_id: str | None) -> None:
@@ -511,10 +528,17 @@ class Store:
         ):
             raise ExternalIdAlreadyReservedError()
 
-    def check_external_id(self, external_id: str) -> None:
-        """Reject duplicates before allocation; create rechecks in its transaction."""
+    def creation_state(
+        self, key: str, external_id: str | None
+    ) -> PreviousRequest | Inventory:
+        """Read just the replay or the new allocation inputs in one transaction."""
         with self._connection() as db:
+            previous = self._find_request(db, key)
+            if previous is not None:
+                return PreviousRequest(previous, self._get_peer(db, previous.peer_id))
+            # Reject duplicates before allocation; create rechecks at reservation.
             self._check_external_id(db, external_id)
+            return self._inventory(db)
 
     def create_peer(
         self,

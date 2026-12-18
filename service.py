@@ -39,7 +39,14 @@ from networking import client_address
 from peer_metadata import PeerMetadata
 from settings import Settings
 from stats import VpnSample, observe_usage
-from storage import OperationRecord, PeerRecord, PeerUsage, Store
+from storage import (
+    Inventory,
+    OperationRecord,
+    PeerRecord,
+    PeerUsage,
+    PreviousRequest,
+    Store,
+)
 from wireguard import Snapshot, WireGuard
 
 logger = logging.getLogger(__name__)
@@ -208,68 +215,67 @@ class PeerService:
         return failures
 
     def reconcile(self) -> Snapshot:
-        snapshot, _ = self._reconcile_inventory()
-        return snapshot
-
-    def _reconcile_inventory(self) -> tuple[Snapshot, Sequence[PeerRecord]]:
-        """On success, the non-deleting records still own all their addresses."""
         with self.store.lock():
-            # Observe before applying anything: an unknown inventory is never empty.
-            snapshot = self.snapshot(force=True)
-            records, pending = self.store.reconciliation_state()
-            desired = {p.public_key: p for p in records if p.wants_access}
-            # Reconciliation can restore a peer before telemetry ever sees the
-            # empty interface. Changing an existing peer in place keeps counters.
-            changes = [key for key in snapshot.peers if key not in desired]
-            absent = []
-            transitions = []
-            for key, peer in desired.items():
-                if not snapshot.matches(peer):
-                    changes.append(key)
-                    if key not in snapshot.peers:
-                        absent.append(peer.id)
-                if peer.psk_pending:
-                    transitions.append(peer)
-            self.store.mark_absent(absent)
-            # A command can fail after taking effect, or succeed without applying.
-            # Verify every pending operation against the same final inventory.
-            failures = {}
-            if changes:
-                failures = self._apply_changes(changes, desired)
-                try:
-                    snapshot = self.snapshot(force=True)
-                except ControlPlaneError as exc:
-                    errors = {
-                        op.id: failures.get(op.public_key, exc.code) for op in pending
-                    }
-                    self.store.finish_reconciliation([], errors)
-                    raise
-            completed = []
-            errors = {}
-            for operation in pending:
-                key = operation.public_key
-                if self._verified(operation, desired.get(key), snapshot):
-                    completed.append(operation)
-                else:
-                    errors[operation.id] = failures.get(key, WireGuardError.code)
-            storage_error = StorageError.code in failures.values()
-            verified = [peer for peer in transitions if snapshot.matches(peer)]
+            return self._reconcile_inventory(self.store.reconciliation_state())
+
+    def _reconcile_inventory(self, inventory: Inventory) -> Snapshot:
+        """Apply the inventory read under the caller's storage lock."""
+        # Observe before applying anything: an unknown inventory is never empty.
+        snapshot = self.snapshot(force=True)
+        records, pending = inventory
+        desired = {p.public_key: p for p in records if p.wants_access}
+        # Reconciliation can restore a peer before telemetry ever sees the
+        # empty interface. Changing an existing peer in place keeps counters.
+        changes = [key for key in snapshot.peers if key not in desired]
+        absent = []
+        transitions = []
+        for key, peer in desired.items():
+            if not snapshot.matches(peer):
+                changes.append(key)
+                if key not in snapshot.peers:
+                    absent.append(peer.id)
+            if peer.psk_pending:
+                transitions.append(peer)
+        self.store.mark_absent(absent)
+        # A command can fail after taking effect, or succeed without applying.
+        # Verify every pending operation against the same final inventory.
+        failures = {}
+        if changes:
+            failures = self._apply_changes(changes, desired)
             try:
-                self.store.confirm_psks(verified)
-            except StorageError:
-                storage_error = True
-            self.store.finish_reconciliation(completed, errors)
-            self.store.confirm_access(
-                [p for p in records if p.access_pending and snapshot.matches(p)]
-            )
-            if storage_error:
-                raise StorageError("Cannot reconcile stored PSK")
-            if changes and (
-                snapshot.peers.keys() != desired.keys()
-                or any(not snapshot.matches(record) for record in desired.values())
-            ):
-                raise WireGuardError("WireGuard state has not converged")
-            return snapshot, records
+                snapshot = self.snapshot(force=True)
+            except ControlPlaneError as exc:
+                errors = {
+                    op.id: failures.get(op.public_key, exc.code) for op in pending
+                }
+                self.store.finish_reconciliation([], errors)
+                raise
+        completed = []
+        errors = {}
+        for operation in pending:
+            key = operation.public_key
+            if self._verified(operation, desired.get(key), snapshot):
+                completed.append(operation)
+            else:
+                errors[operation.id] = failures.get(key, WireGuardError.code)
+        storage_error = StorageError.code in failures.values()
+        verified = [peer for peer in transitions if snapshot.matches(peer)]
+        try:
+            self.store.confirm_psks(verified)
+        except StorageError:
+            storage_error = True
+        self.store.finish_reconciliation(completed, errors)
+        self.store.confirm_access(
+            [p for p in records if p.access_pending and snapshot.matches(p)]
+        )
+        if storage_error:
+            raise StorageError("Cannot reconcile stored PSK")
+        if changes and (
+            snapshot.peers.keys() != desired.keys()
+            or any(not snapshot.matches(record) for record in desired.values())
+        ):
+            raise WireGuardError("WireGuard state has not converged")
+        return snapshot
 
     def is_ready(self) -> bool:
         with self.store.lock():
@@ -315,14 +321,6 @@ class PeerService:
                 return address
         raise AddressPoolExhaustedError()
 
-    def _allocate(self, request: PeerCreate) -> tuple[str, str]:
-        # The caller holds the lock through reservation. Failed reconciliation
-        # cannot free an address, and we can release the inventory before writing.
-        snapshot, records = self._reconcile_inventory()
-        if request.public_key == snapshot.public_key:
-            raise InputError("A peer cannot use the server public key")
-        return snapshot.public_key, self._address(request.address, records)
-
     def create(self, request: PeerCreate, request_key: str) -> CreateResult:
         # Preserve the original JSON fingerprint for peers created without a PSK.
         # An omitted flag on retry must follow the original node default.
@@ -339,13 +337,14 @@ class PeerService:
         ).hexdigest()
         fingerprint = with_psk if use_psk else without_psk
         with self.store.lock():
-            previous = self.store.find_request(request_key)
-            if previous is not None:
+            state = self.store.creation_state(request_key, request.external_id)
+            if isinstance(state, PreviousRequest):
+                previous = state.operation
                 if previous.fingerprint != fingerprint and (
                     explicit or previous.fingerprint not in (with_psk, without_psk)
                 ):
                     raise IdempotencyKeyMismatchError()
-                record = self.store.get_peer(previous.peer_id)
+                record = state.peer
                 if record is None or record.state == "deleting":
                     raise IdempotencyPeerRevokedError()
                 return CreateResult(
@@ -353,9 +352,13 @@ class PeerService:
                     operation=previous,
                     replayed=True,
                 )
-            if request.external_id is not None:
-                self.store.check_external_id(request.external_id)
-            server_key, address = self._allocate(request)
+            # Non-deleting records own every reservation after successful
+            # reconciliation. Keep the lock until the new reservation commits.
+            server_key = self._reconcile_inventory(state).public_key
+            if request.public_key == server_key:
+                raise InputError("A peer cannot use the server public key")
+            address = self._address(request.address, state.records)
+            del state
             private_key = None
             public_key = request.public_key
             if public_key is None:

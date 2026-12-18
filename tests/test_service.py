@@ -230,6 +230,22 @@ def trace_storage():
         yield connections, statements
 
 
+@pytest.mark.parametrize("use_psk", [False, True])
+def test_creation_groups_initial_reads_and_keeps_separate_commits(node, use_psk):
+    body = PeerCreate(key_mode="generated", external_id="office", use_psk=use_psk)
+    with trace_storage() as (connections, statements):
+        created = node.create(body, "first")
+    # Read inventory, commit reservation, authenticate stored PSK if present,
+    # then commit the verified operation.
+    assert created.peer.applied and connections.call_count == 3 + int(use_psk)
+    assert statements.count("COMMIT") == 2
+    with trace_storage() as (connections, statements):
+        replay = node.create(body, "first")
+    assert replay.replayed and replay.peer == created.peer
+    assert connections.call_count == 1
+    assert statements.count("SELECT") == 2 and "COMMIT" not in statements
+
+
 def test_filtered_page_reads_one_query_and_snapshot(http_node, http_kernel):
     body = PeerCreate(key_mode="generated", name="Laptop")
     for index in range(6):
