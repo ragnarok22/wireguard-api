@@ -51,6 +51,8 @@ def client(app: FastAPI) -> Iterator[TestClient]:
         ("POST", "/v1/peers"),
         ("GET", f"/v1/peers/{uuid4()}"),
         ("PATCH", f"/v1/peers/{uuid4()}"),
+        ("POST", f"/v1/peers/{uuid4()}/suspend"),
+        ("POST", f"/v1/peers/{uuid4()}/resume"),
         ("GET", f"/v1/peers/{uuid4()}/stats"),
         ("DELETE", f"/v1/peers/{uuid4()}"),
         ("GET", f"/v1/peers/{uuid4()}/config-template"),
@@ -540,6 +542,102 @@ def test_real_failed_observation_returns_ready_503_but_live_200(
     command.assert_called()
 
 
+def test_suspend_resume_http_contract_and_monitoring(
+    client, app, http_kernel, http_node
+):
+    result = post_generated(client)
+    peer = result.json()["peer"]
+    path = result.headers["Location"]
+    template = client.get(path + "/config-template", headers=AUTH).json()
+    sampler = app.state.telemetry
+    sampler.sample_vpn()
+    usage = sampler.peer_stats(peer["id"])
+    held = peer | {"state": "suspended", "observation": None}
+    for _ in range(2):
+        response = client.post(path + "/suspend", headers=AUTH)
+        assert response.status_code == 200 and response.json() == held
+    assert http_kernel.events == [
+        ("add", peer["public_key"]),
+        ("remove", peer["public_key"]),
+    ]
+    assert client.get(path, headers=AUTH).json() == held
+    assert client.get("/v1/peers", headers=AUTH).json()["items"] == [held]
+    assert client.get("/readyz").status_code == 200
+    sampler.sample_vpn()
+    stats = client.get("/v1/stats", headers=AUTH).json()
+    assert stats["peers"]["active"] == stats["peers"]["observed"] == 0
+    assert stats["peers"]["suspended"] == stats["peers"]["applied"] == 1
+    assert stats["peers"]["suspended_present"] == stats["pending_operations"] == 0
+    assert stats["pool"]["reserved"] == 1 and stats["pool"]["available"] == 252
+    saved = client.get(path + "/stats", headers=AUTH).json()
+    assert saved["rx_bytes_total"] == usage.rx_bytes_total
+    assert saved["rx_bytes_per_second"] is saved["tx_bytes_per_second"] is None
+    metrics = client.get("/metrics").text
+    assert "wireguard_suspended_peers 1.0\n" in metrics
+    assert "wireguard_suspended_peers_present 0.0\n" in metrics
+    assert "wireguard_peers_total 0.0\n" in metrics
+    assert peer["public_key"] not in metrics
+
+    # A suspended peer reappearing is drift even though its identity is registered.
+    http_kernel.add_peer(peer["public_key"], peer["address"] + "/32")
+    assert client.get("/readyz").status_code == 503
+    sampler.sample_vpn()
+    counts = client.get("/v1/stats", headers=AUTH).json()["peers"]
+    assert (
+        counts["suspended_present"] == 1
+        and counts["unmanaged"] == counts["applied"] == 0
+    )
+    assert "wireguard_suspended_peers_present 1.0\n" in client.get("/metrics").text
+    http_node.reconcile()
+    http_kernel.events.clear()
+    for _ in range(2):
+        response = client.post(path + "/resume", headers=AUTH)
+        assert response.status_code == 200 and response.json() == peer
+    assert http_kernel.events == [("add", peer["public_key"])]
+    assert http_kernel.generated_psks == http_kernel.generated == 1
+    assert client.get(path + "/config-template", headers=AUTH).json() == template
+    assert "wireguard_suspended_peers 0.0\n" in client.get("/metrics").text
+
+
+@pytest.mark.parametrize(
+    "action,opposite,transition,target",
+    [
+        ("suspend", "resume", "suspending", "suspended"),
+        ("resume", "suspend", "resuming", "active"),
+    ],
+)
+def test_access_retry_during_outage_and_conflicting_requests(
+    app, client, http_kernel, action, opposite, transition, target
+):
+    path = post_generated(client).headers["Location"]
+    if action == "resume":
+        assert client.post(path + "/suspend", headers=AUTH).status_code == 200
+    http_kernel.fail_observe = True
+    for _ in range(2):
+        pending = client.post(f"{path}/{action}", headers=AUTH)
+        assert pending.status_code == 202 and pending.headers["Location"] == path
+        assert pending.headers["Retry-After"] == "5"
+        assert pending.json()["state"] == transition and not pending.json()["applied"]
+        assert pending.json()["observation"] is None
+    http_kernel.fail_observe = False
+    assert_error(
+        client.post(f"{path}/{opposite}", headers=AUTH), 409, "access_change_pending"
+    )
+    assert_error(client.delete(path + "/psk", headers=AUTH), 409, "peer_not_active")
+    assert client.get("/readyz").status_code == 503
+    app.state.telemetry.sample_vpn()
+    stats = client.get("/v1/stats", headers=AUTH).json()
+    assert stats["peers"][transition] == stats["pending_operations"] == 1
+    assert stats["pool"]["reserved"] == 1
+    assert "wireguard_pending_operations 1.0\n" in client.get("/metrics").text
+    assert client.post(f"{path}/{action}", headers=AUTH).status_code == 200
+    peer = client.get(path, headers=AUTH).json()
+    assert peer["state"] == target and peer["applied"]
+    assert client.get("/readyz").status_code == 200
+    assert client.delete(path, headers=AUTH).status_code == 204
+    assert_error(client.post(f"{path}/{action}", headers=AUTH), 404, "not_found")
+
+
 def test_metrics_distinguish_observed_zero_from_failed_observation(
     client: TestClient,
     http_kernel: FakeWireGuard,
@@ -562,6 +660,8 @@ def test_metrics_distinguish_observed_zero_from_failed_observation(
     assert failed.status_code == 200
     assert "wireguard_available 0.0\n" in failed.text
     assert "wireguard_peers_total NaN\n" in failed.text
+    assert "wireguard_suspended_peers NaN\n" in failed.text
+    assert "wireguard_suspended_peers_present NaN\n" in failed.text
     assert "wireguard_pending_operations -1.0\n" in failed.text
     assert "wireguard_peer_transfer_rx_bytes{" not in failed.text
 
@@ -600,6 +700,8 @@ def test_openapi_exact_response_models_and_error_schema(app: FastAPI) -> None:
         },
         ("/v1/peers/{peer_id}", "get"): {"200": "PeerView"},
         ("/v1/peers/{peer_id}", "patch"): {"200": "PeerView"},
+        ("/v1/peers/{peer_id}/suspend", "post"): {"200": "PeerView", "202": "PeerView"},
+        ("/v1/peers/{peer_id}/resume", "post"): {"200": "PeerView", "202": "PeerView"},
         ("/v1/peers/{peer_id}/stats", "get"): {"200": "PeerUsageStats"},
         ("/v1/peers/{peer_id}", "delete"): {"202": "OperationRecord"},
         ("/v1/peers/{peer_id}/config-template", "get"): {"200": "ConfigTemplate"},
@@ -627,7 +729,14 @@ def test_openapi_exact_response_models_and_error_schema(app: FastAPI) -> None:
                 ] == {"$ref": "#/components/schemas/ErrorResponse"}
     assert "content" not in paths["/v1/peers/{peer_id}"]["delete"]["responses"]["204"]
     peer = schema["components"]["schemas"]["PeerView"]["properties"]
-    assert peer["state"]["enum"] == ["pending", "active", "deleting"]
+    assert peer["state"]["enum"] == [
+        "pending",
+        "active",
+        "deleting",
+        "suspending",
+        "suspended",
+        "resuming",
+    ]
     assert set(peer) == {
         "id",
         "name",
@@ -676,7 +785,15 @@ def test_openapi_peer_metadata_contract(app: FastAPI) -> None:
 def test_openapi_conflict_examples_by_operation(app: FastAPI) -> None:
     paths = app.openapi()["paths"]
     psk = "/v1/peers/{peer_id}/psk"
+    access = {
+        "peer_creation_pending",
+        "peer_deleting",
+        "psk_change_pending",
+        "access_change_pending",
+    }
     expected = {
+        ("/v1/peers/{peer_id}/suspend", "post"): access,
+        ("/v1/peers/{peer_id}/resume", "post"): access,
         ("/v1/peers", "post"): {
             "address_pool_exhausted",
             "address_already_reserved",

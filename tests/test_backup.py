@@ -81,7 +81,11 @@ def test_backup_serializes_first_psk_but_releases_lock_before_compression(
         with store.lock():
             future = executor.submit(capture)
             assert start.wait(2)
-            first, _ = store.create_peer(public_key(1), "10.13.13.2", psk=public_key(2))
+            first, creation = store.create_peer(
+                public_key(1), "10.13.13.2", psk=public_key(2)
+            )
+            store.complete_operation(creation.id)
+            store.confirm_access([store.request_access(first.id, suspend=True)])
             second, _ = store.create_peer(public_key(3), "10.13.13.3")
             deletion = store.request_delete(second.id)
             store.complete_operation(deletion.id)
@@ -90,6 +94,7 @@ def test_backup_serializes_first_psk_but_releases_lock_before_compression(
     stage.mkdir()
     backup.verify(archive, PASSWORD, stage)
     restored = store_at(stage, BINDING)
+    assert restored.get_peer(first.id).state == "suspended"
     assert restored.peer_psk(first) == public_key(2)
     assert restored.get_peer(second.id) is None
     operation = restored.get_operation(deletion.id)

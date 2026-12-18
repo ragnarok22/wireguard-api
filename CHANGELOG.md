@@ -8,10 +8,18 @@ All notable changes to this project will be documented in this file.
 - Set an optional `name`, `description` and unique `external_id` when creating
   a peer. [Edit these fields](README.md#peer-metadata) with
   `PATCH /v1/peers/{peer_id}` without interrupting the tunnel.
+- [Suspend and resume a peer](README.md#suspend-and-resume-a-peer) with
+  `POST /v1/peers/{peer_id}/suspend` and `/resume`. The original profile,
+  address reservation, metadata and usage totals survive a suspension.
+- VPN statistics and Prometheus report suspended peers and flag suspended
+  keys unexpectedly present in WireGuard.
 
 ### Changed
-- Startup upgrades SQLite schemas 1–3 to schema 4. Existing peers start with
-  empty metadata. Take an [offline checkpoint](README.md#consistent-offline-backups)
+- Peer `state` now includes `suspending`, `suspended` and `resuming`.
+  For a suspended peer, `applied: true` confirms absence from WireGuard.
+  Pending access changes count toward pending operations and block readiness.
+- Startup upgrades SQLite schemas 1–4 to schema 5. Existing access and metadata
+  are preserved. Take an [offline checkpoint](README.md#consistent-offline-backups)
   before upgrading and use the original image to restore older archives.
 
 ## [0.11.0] - 2026-12-17

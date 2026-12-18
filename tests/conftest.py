@@ -151,12 +151,15 @@ def restart(node: PeerService, **overrides: object) -> PeerService:
 
 
 def use_older_schema(store: Store, version: int) -> None:
-    """Recreate the pre-metadata layout with the fixture's existing reservations."""
+    """Recreate an older layout with the fixture's existing reservations."""
     with closing(sqlite3.connect(store.path)) as db, db:
-        db.execute("DROP INDEX peer_external_id")
-        db.execute("ALTER TABLE peers DROP COLUMN external_id")
-        db.execute("ALTER TABLE peers DROP COLUMN description")
-        db.execute("ALTER TABLE peers DROP COLUMN name")
+        db.execute("DROP INDEX peer_access")
+        db.execute("ALTER TABLE peers DROP COLUMN access_state")
+        if version < 4:
+            db.execute("DROP INDEX peer_external_id")
+            db.execute("ALTER TABLE peers DROP COLUMN external_id")
+            db.execute("ALTER TABLE peers DROP COLUMN description")
+            db.execute("ALTER TABLE peers DROP COLUMN name")
         if version < 3:
             db.execute("DROP TABLE peer_usage")
         if version < 2:

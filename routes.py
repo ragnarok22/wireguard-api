@@ -37,6 +37,13 @@ def _pending_headers(location: str) -> dict[str, str]:
     return {"Location": location, "Retry-After": "5"}
 
 
+def _peer_change_response(peer: PeerView, response: Response) -> PeerView:
+    if not peer.applied:
+        response.status_code = 202
+        response.headers.update(_pending_headers(f"/v1/peers/{peer.id}"))
+    return peer
+
+
 def _conflict_response(*conflicts: type[errors.ConflictError]) -> dict[str, object]:
     examples = {
         error.code: {"value": {"code": error.code, "detail": error.default_detail}}
@@ -146,8 +153,52 @@ def build_router(service: PeerService, telemetry: Telemetry) -> APIRouter:
         tags=["peers"],
     )
     def patch_peer(peer_id: UUID, body: PeerPatch) -> PeerView:
-        """Edit a pending or active peer's metadata without changing the tunnel."""
+        """Edit metadata without changing access. Deleting peers cannot be edited."""
         return service.patch(str(peer_id), body)
+
+    access_responses: dict[int | str, dict[str, Any]] = {
+        202: {
+            "model": PeerView,
+            "description": "Intent saved. Poll the peer at Location for verification.",
+        },
+        409: _conflict_response(
+            errors.PeerCreationPendingError,
+            errors.PeerDeletingError,
+            errors.PskChangePendingError,
+            errors.AccessChangePendingError,
+        ),
+    }
+
+    @router.post(
+        "/peers/{peer_id}/suspend",
+        response_model=PeerView,
+        responses=access_responses,
+        tags=["peers"],
+    )
+    def suspend_peer(peer_id: UUID, response: Response) -> PeerView:
+        """Suspend access while retaining the profile, reservation and usage.
+
+        Repeat to retry or verify absence. Only `suspended` with `applied: true`
+        confirms that the peer is off the interface.
+        """
+        return _peer_change_response(
+            service.change_access(str(peer_id), suspend=True), response
+        )
+
+    @router.post(
+        "/peers/{peer_id}/resume",
+        response_model=PeerView,
+        responses=access_responses,
+        tags=["peers"],
+    )
+    def resume_peer(peer_id: UUID, response: Response) -> PeerView:
+        """Restore the existing address, public key and PSK without issuing credentials.
+
+        Repeat to retry or verify installation. Wait for `active` with `applied: true`.
+        """
+        return _peer_change_response(
+            service.change_access(str(peer_id), suspend=False), response
+        )
 
     @router.get(
         "/peers/{peer_id}/stats", response_model=PeerUsageStats, tags=["statistics"]
@@ -204,15 +255,6 @@ def build_router(service: PeerService, telemetry: Telemetry) -> APIRouter:
         response.headers["Cache-Control"] = "no-store"
         return service.prepare_psk(str(peer_id))
 
-    def change_psk(
-        peer_id: UUID, preparation_id: UUID | None, response: Response
-    ) -> PeerView:
-        peer = service.change_psk(str(peer_id), preparation_id)
-        if not peer.applied:
-            response.status_code = 202
-            response.headers.update(_pending_headers(f"/v1/peers/{peer_id}"))
-        return peer
-
     @router.put(
         "/peers/{peer_id}/psk",
         response_model=PeerView,
@@ -228,7 +270,9 @@ def build_router(service: PeerService, telemetry: Telemetry) -> APIRouter:
         peer_id: UUID, body: PskActivation, response: Response
     ) -> PeerView:
         """Apply a previously prepared PSK. Poll the peer if pending."""
-        return change_psk(peer_id, body.preparation_id, response)
+        return _peer_change_response(
+            service.change_psk(str(peer_id), body.preparation_id), response
+        )
 
     @router.delete(
         "/peers/{peer_id}/psk",
@@ -241,7 +285,7 @@ def build_router(service: PeerService, telemetry: Telemetry) -> APIRouter:
     )
     def disable_psk(peer_id: UUID, response: Response) -> PeerView:
         """Discard a preparation or remove the active PSK. Poll the peer if pending."""
-        return change_psk(peer_id, None, response)
+        return _peer_change_response(service.change_psk(str(peer_id), None), response)
 
     @router.get("/server", response_model=ServerView, tags=["server"])
     def server() -> ServerView:

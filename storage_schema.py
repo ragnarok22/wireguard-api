@@ -11,7 +11,7 @@ from keys import validate_nonzero_key
 from networking import client_address
 from peer_metadata import PeerMetadata
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 MISSING_DATABASE = "Peer database missing or empty; restore a complete backup"
 _UNRECOGNIZED = "Unrecognized peer storage schema"
 
@@ -79,6 +79,7 @@ _COLUMNS = {
     ),
 }
 _V4_PEER_COLUMNS = (_COLUMNS["peers"] + " name description external_id").split()
+_V5_PEER_COLUMNS = [*_V4_PEER_COLUMNS, "access_state"]
 
 
 def _version(db: sqlite3.Connection) -> int:
@@ -103,15 +104,19 @@ def _version(db: sqlite3.Connection) -> int:
         raise StorageError(_UNRECOGNIZED) from None
     for table in tables:
         columns = [row[1] for row in db.execute(f"PRAGMA table_xinfo({table})")]
-        # Versions 3 and 4 have the same tables. A partial upgrade is invalid.
-        if table == "peers" and version == 3 and columns == _V4_PEER_COLUMNS:
+        # Versions 3–5 have the same tables. A partial upgrade is invalid.
+        if (
+            table == "peers"
+            and version == 3
+            and columns in (_V4_PEER_COLUMNS, _V5_PEER_COLUMNS)
+        ):
             index = db.execute(
                 """SELECT sql FROM sqlite_master
                    WHERE type='index' AND name='peer_external_id'"""
             ).fetchone()
             if index != (_EXTERNAL_ID_INDEX,):
                 raise StorageError(_UNRECOGNIZED)
-            version = 4
+            version = 5 if columns == _V5_PEER_COLUMNS else 4
         elif columns != _COLUMNS[table].split():
             raise StorageError(_UNRECOGNIZED)
     return version
@@ -161,7 +166,18 @@ def upgrade(
         db.execute("ALTER TABLE peers ADD COLUMN description TEXT")
         db.execute("ALTER TABLE peers ADD COLUMN external_id TEXT")
         db.execute(_EXTERNAL_ID_INDEX)
+    if version < 5:
+        # Only completed creations can carry a hold. NULL keeps normal access.
+        db.execute(
+            """ALTER TABLE peers ADD COLUMN access_state TEXT
+               CHECK(access_state IS NULL OR (state = 'active' AND
+                     access_state IN ('suspending','suspended','resuming')))"""
+        )
         db.execute("UPDATE metadata SET version = ?", (SCHEMA_VERSION,))
+    db.execute(
+        """CREATE INDEX IF NOT EXISTS peer_access ON peers(access_state)
+           WHERE access_state IS NOT NULL"""
+    )
     db.execute(_PSK_TRANSITION_INDEX)
     if migrated:
         return False
@@ -198,6 +214,14 @@ def _check_timestamp(value: float) -> None:
 
 def _check_peers(db: sqlite3.Connection, server: IPv4Interface) -> None:
     reservations = {}
+    if db.execute(
+        """SELECT 1 FROM peers p LEFT JOIN peer_psks k ON k.peer_id = p.id
+           WHERE p.access_state IS NOT NULL AND (
+               p.state != 'active' OR k.status IN ('enabling','disabling') OR
+               p.access_state NOT IN ('suspending','suspended','resuming')
+           ) LIMIT 1"""
+    ).fetchone():
+        raise StorageError("Invalid stored access transition")
     peers = db.execute(
         """SELECT id, public_key, address, state, created_at,
                   name, description, external_id FROM peers"""

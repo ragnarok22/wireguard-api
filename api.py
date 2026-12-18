@@ -183,13 +183,13 @@ def create_app(
     )
     def metrics() -> Response:
         try:
-            snapshot = node.snapshot()
-            pending = node.store.pending_count()
+            snapshot, pending, suspended = node.metrics_snapshot()
         except ControlPlaneError:
             snapshot = None
             pending = -1
+            suspended = frozenset()
         return Response(
-            content=collector.render(snapshot, pending),
+            content=collector.render(snapshot, pending, suspended),
             headers={"Content-Type": CONTENT_TYPE_LATEST},
         )
 

@@ -20,11 +20,14 @@ from uuid import UUID, uuid4
 
 import storage_schema as schema
 from errors import (
+    AccessChangePendingError,
     AddressAlreadyReservedError,
     ExternalIdAlreadyReservedError,
     IdempotencyKeyMismatchError,
     NotFoundError,
+    PeerCreationPendingError,
     PeerDeletingError,
+    PskChangePendingError,
     PskPreparationMismatchError,
     PublicKeyAlreadyExistsError,
     StorageError,
@@ -37,7 +40,9 @@ from psk import load_cipher, psk_digest, seal, unseal
 from storage_lock import StorageLock
 
 # Keep the enum inline in PeerView's existing OpenAPI schema.
-PeerState = Literal["pending", "active", "deleting"]
+PeerState = Literal[
+    "pending", "active", "deleting", "suspending", "suspended", "resuming"
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,6 +61,14 @@ class PeerRecord:
     @property
     def psk_pending(self) -> bool:
         return self.psk_status in ("enabling", "disabling")
+
+    @property
+    def access_pending(self) -> bool:
+        return self.state in ("suspending", "resuming")
+
+    @property
+    def wants_access(self) -> bool:
+        return self.state in ("pending", "active", "resuming")
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,7 +103,8 @@ class OperationRecord:
 _NO_METADATA = PeerMetadata()
 
 # Keep operator notes out of full-inventory telemetry and reconciliation reads.
-_PEER_COLUMNS = """SELECT p.id, p.public_key, p.address, p.state, p.created_at,
+_PEER_COLUMNS = """SELECT p.id, p.public_key, p.address,
+    coalesce(p.access_state, p.state), p.created_at,
     k.status,
     CASE WHEN k.status IN ('enabling','enabled') THEN k.digest END AS psk_digest"""
 _PEER_FROM = " FROM peers p LEFT JOIN peer_psks k ON p.id = k.peer_id"
@@ -412,13 +426,17 @@ class Store:
         """Forget old counters before reinstalling peers absent from a fresh dump."""
         if not peer_ids:
             return
-        now = time.time()
         with self._connection(write=True) as connection:
-            connection.executemany(
-                """UPDATE peer_usage SET last_rx_bytes = NULL, last_tx_bytes = NULL,
-                   sampled_at = ? WHERE peer_id = ? AND last_rx_bytes IS NOT NULL""",
-                ((now, peer_id) for peer_id in peer_ids),
-            )
+            self._clear_baselines(connection, peer_ids)
+
+    @staticmethod
+    def _clear_baselines(db: sqlite3.Connection, peer_ids: Iterable[str]) -> None:
+        now = time.time()
+        db.executemany(
+            """UPDATE peer_usage SET last_rx_bytes = NULL, last_tx_bytes = NULL,
+               sampled_at = ? WHERE peer_id = ? AND last_rx_bytes IS NOT NULL""",
+            ((now, peer_id) for peer_id in peer_ids),
+        )
 
     @staticmethod
     def _get_operation(
@@ -449,12 +467,11 @@ class Store:
 
     def reconciliation_state(
         self,
-    ) -> tuple[dict[str, PeerRecord], list[OperationRecord]]:
+    ) -> tuple[list[PeerRecord], list[OperationRecord]]:
         """Release the read transaction before executing any kernel commands."""
         with self._connection() as db:
             rows = db.execute(_INVENTORY_QUERY + " WHERE p.state != 'deleting'")
-            desired = {peer.public_key: peer for peer in starmap(PeerRecord, rows)}
-            return desired, self._pending_operations(db)
+            return list(starmap(PeerRecord, rows)), self._pending_operations(db)
 
     def find_request(self, key: str) -> OperationRecord | None:
         with self._connection() as connection:
@@ -672,6 +689,45 @@ class Store:
         if failed:
             raise StorageError("PSK change could not be confirmed")
 
+    def request_access(self, peer_id: str, *, suspend: bool) -> PeerRecord:
+        """Serialize with deletion and PSK changes; retries keep the same intent."""
+        with self._connection(write=True) as db:
+            peer = self._get_peer(db, peer_id)
+            if peer is None:
+                raise NotFoundError("Peer not found")
+            if peer.state == "deleting":
+                raise PeerDeletingError()
+            if peer.state == "pending":
+                raise PeerCreationPendingError()
+            if peer.psk_pending:
+                raise PskChangePendingError()
+            target = "suspended" if suspend else "active"
+            state = "suspending" if suspend else "resuming"
+            if peer.state in (target, state):
+                return peer
+            if peer.access_pending:
+                raise AccessChangePendingError()
+            db.execute(
+                "UPDATE peers SET access_state = ? WHERE id = ?", (state, peer_id)
+            )
+            return replace(peer, state=state)
+
+    def confirm_access(self, peers: list[PeerRecord]) -> None:
+        """Confirm only the transition observed, never a later intent or deletion."""
+        if not peers:
+            return
+        with self._connection(write=True) as db:
+            changed = db.executemany(
+                """UPDATE peers SET access_state =
+                       CASE WHEN access_state = 'suspending' THEN 'suspended' END
+                   WHERE id = ? AND access_state = ?
+                     AND access_state IN ('suspending','resuming')""",
+                ((peer.id, peer.state) for peer in peers),
+            )
+            if changed.rowcount != len(peers):
+                raise StorageError("Access change could not be confirmed")
+            self._clear_baselines(db, (p.id for p in peers if p.state == "suspending"))
+
     def request_delete(self, peer_id: str) -> OperationRecord:
         with self._connection(write=True) as connection:
             peer = self._get_peer(connection, peer_id)
@@ -703,7 +759,8 @@ class Store:
             )
             self._insert_operation(connection, operation)
             connection.execute(
-                "UPDATE peers SET state = 'deleting' WHERE id = ?", (peer_id,)
+                "UPDATE peers SET state = 'deleting', access_state = NULL WHERE id = ?",
+                (peer_id,),
             )
             return operation
 
@@ -776,6 +833,8 @@ class Store:
         return int(
             db.execute(
                 """SELECT (SELECT count(*) FROM operations WHERE status = 'pending')
+                    + (SELECT count(*) FROM peers
+                       WHERE access_state IN ('suspending','resuming'))
                     + (SELECT count(*) FROM peer_psks k JOIN peers p
                        ON p.id = k.peer_id WHERE p.state = 'active'
                        AND k.status IN ('enabling','disabling'))"""
@@ -785,3 +844,11 @@ class Store:
     def pending_count(self) -> int:
         with self._connection() as db:
             return self._pending_count(db)
+
+    def monitoring_state(self) -> tuple[int, frozenset[str]]:
+        """Read pending work and confirmed holds in one SQLite snapshot."""
+        with self._connection() as db:
+            rows = db.execute(
+                "SELECT public_key FROM peers WHERE access_state = 'suspended'"
+            )
+            return self._pending_count(db), frozenset(row[0] for row in rows)
