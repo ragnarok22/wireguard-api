@@ -16,6 +16,7 @@ from models import (
     CreateResult,
     ErrorResponse,
     PeerCreate,
+    PeerListQuery,
     PeerPage,
     PeerPatch,
     PeerUsageStats,
@@ -91,11 +92,13 @@ def build_router(service: PeerService, telemetry: Telemetry) -> APIRouter:
     )
 
     @router.get("/peers", response_model=PeerPage, tags=["peers"])
-    def list_peers(
-        limit: Annotated[int, Query(ge=1, le=100)] = 50,
-        after: UUID | None = None,
-    ) -> PeerPage:
-        return service.list(limit, None if after is None else str(after))
+    def list_peers(query: Annotated[PeerListQuery, Query()]) -> PeerPage:
+        """Match all supplied filters before paging in ascending UUID order.
+
+        Name and external ID are trimmed. Omit filters to list every peer.
+        Pass `next_cursor` as `after` with the same filters for the next page.
+        """
+        return service.list(query)
 
     @router.post(
         "/peers",

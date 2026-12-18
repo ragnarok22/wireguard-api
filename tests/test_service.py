@@ -22,7 +22,7 @@ from errors import (
     StorageError,
     WireGuardError,
 )
-from models import CreateResult, PeerCreate
+from models import CreateResult, PeerCreate, PeerListQuery
 from service import PeerService
 from wireguard import Snapshot
 
@@ -220,6 +220,19 @@ def trace_storage():
 
     with patch.object(sqlite3, "connect", side_effect=traced) as connections:
         yield connections, statements
+
+
+def test_filtered_page_reads_one_query_and_snapshot(http_node, http_kernel):
+    body = PeerCreate(key_mode="generated", name="Laptop")
+    for index in range(6):
+        http_node.create(body, str(index))
+    query = PeerListQuery(limit=4, name="top", state="active", psk_enabled=True)
+    before = http_kernel.observations
+    with trace_storage() as (connections, statements):
+        result = http_node.list(query)
+    assert len(result.items) == 4 and result.next_cursor == result.items[-1].id
+    assert connections.call_count == statements.count("SELECT") == 1
+    assert http_kernel.observations - before == 1
 
 
 def test_reconcile_verifies_pending_creates_in_one_batch(node: PeerService) -> None:
@@ -557,13 +570,14 @@ def test_snapshot_ttl_force_failure_and_cache_invalidation(
 
 
 def test_pagination_and_missing_resources(node: PeerService) -> None:
-    assert node.list(2, None).items == []
+    query = PeerListQuery(limit=2)
+    assert node.list(query).items == []
     created = [create(node, str(index)) for index in range(3)]
     expected = sorted(result.peer.id for result in created)
-    first = node.list(2, None)
+    first = node.list(query)
     assert [peer.id for peer in first.items] == expected[:2]
     assert first.next_cursor == expected[1]
-    last = node.list(2, first.next_cursor)
+    last = node.list(PeerListQuery(limit=2, after=first.next_cursor))
     assert [peer.id for peer in last.items] == expected[2:]
     assert last.next_cursor is None
     for lookup in (node.get, node.operation, node.delete, node.template):

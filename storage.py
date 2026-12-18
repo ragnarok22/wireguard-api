@@ -103,10 +103,12 @@ class OperationRecord:
 _NO_METADATA = PeerMetadata()
 
 # Keep operator notes out of full-inventory telemetry and reconciliation reads.
-_PEER_COLUMNS = """SELECT p.id, p.public_key, p.address,
-    coalesce(p.access_state, p.state), p.created_at,
+_PUBLIC_STATE = "coalesce(p.access_state, p.state)"
+_PSK_ENABLED = "k.status IN ('enabling','enabled')"
+_PEER_COLUMNS = f"""SELECT p.id, p.public_key, p.address,
+    {_PUBLIC_STATE}, p.created_at,
     k.status,
-    CASE WHEN k.status IN ('enabling','enabled') THEN k.digest END AS psk_digest"""
+    CASE WHEN {_PSK_ENABLED} THEN k.digest END AS psk_digest"""
 _PEER_FROM = " FROM peers p LEFT JOIN peer_psks k ON p.id = k.peer_id"
 _INVENTORY_QUERY = _PEER_COLUMNS + _PEER_FROM
 _PEER_QUERY = _PEER_COLUMNS + ", p.name, p.description, p.external_id" + _PEER_FROM
@@ -335,18 +337,41 @@ class Store:
             return row is not None
 
     def list_peers(
-        self, limit: int | None = None, after: str | None = None
+        self,
+        limit: int | None = None,
+        after: str | None = None,
+        *,
+        name: str | None = None,
+        external_id: str | None = None,
+        address: str | None = None,
+        state: PeerState | None = None,
+        psk_enabled: bool | None = None,
     ) -> list[PeerRecord]:
         size = -1 if limit is None else max(0, limit)
+        predicates = []
+        values: list[str | int] = []
+        for condition, value in (
+            ("p.id > ?", after),
+            ("p.external_id = ?", external_id),
+            ("p.address = ?", address),
+            (f"{_PUBLIC_STATE} = ?", state),
+            (f"coalesce({_PSK_ENABLED}, 0) = ?", psk_enabled),
+        ):
+            if value is not None:
+                predicates.append(condition)
+                values.append(value)
         with self._connection() as connection:
-            if after is None:
-                rows = connection.execute(
-                    _PEER_QUERY + " ORDER BY p.id LIMIT ?", (size,)
+            if name is not None:
+                # SQLite lower() only folds ASCII. instr treats wildcards literally.
+                connection.create_function(
+                    "casefold", 1, str.casefold, deterministic=True
                 )
-            else:
-                rows = connection.execute(
-                    _PEER_QUERY + " WHERE p.id > ? ORDER BY p.id LIMIT ?", (after, size)
-                )
+                predicates.append("instr(casefold(coalesce(p.name, '')), ?) > 0")
+                values.append(name.casefold())
+            where = " WHERE " + " AND ".join(predicates) if predicates else ""
+            rows = connection.execute(
+                _PEER_QUERY + where + " ORDER BY p.id LIMIT ?", (*values, size)
+            )
             return list(starmap(PeerRecord, rows))
 
     @staticmethod

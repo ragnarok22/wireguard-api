@@ -291,6 +291,12 @@ def smoke_test(image: str) -> None:
         assert not json.loads(content)["psk_enabled"]
         status, content = request("/v1/peers")
         assert status == 200 and len(json.loads(content)["items"]) == 2
+        status, content = request(
+            "/v1/peers?name=ApT&state=active&psk_enabled=true&limit=1"
+        )
+        filtered = json.loads(content)
+        assert status == 200 and filtered["next_cursor"] is None
+        assert [item["id"] for item in filtered["items"]] == [peer["id"]]
 
         def metrics_ready() -> bool:
             status, content = request("/metrics", auth=None)

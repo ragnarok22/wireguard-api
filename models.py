@@ -15,7 +15,7 @@ from pydantic import (
 )
 
 from keys import validate_nonzero_key
-from peer_metadata import PeerMetadata
+from peer_metadata import PeerMetadata, ShortText
 from storage import OperationRecord, PeerState
 from wireguard import PeerStats
 
@@ -100,6 +100,38 @@ class PeerView(BaseModel):
     )
     psk_enabled: bool
     observation: PeerStats | None
+
+
+class PeerListQuery(BaseModel):
+    limit: int = Field(default=50, ge=1, le=100)
+    after: UUID | None = Field(
+        default=None, description="Exclusive UUID cursor. Repeat the same filters."
+    )
+    name: ShortText | None = Field(
+        default=None,
+        description="Literal substring, Unicode case-insensitive. % and _ are literal.",
+    )
+    external_id: ShortText | None = Field(
+        default=None, description="Exact, case-sensitive integration ID."
+    )
+    address: IPv4Address | None = Field(
+        default=None, description="Exact IPv4 address without a prefix length."
+    )
+    state: PeerState | None = Field(
+        default=None, description="Exact public peer state, including transitions."
+    )
+    psk_enabled: StrictBool | None = Field(
+        default=None, description="Desired PSK setting. Use lowercase true or false."
+    )
+
+    @field_validator("psk_enabled", mode="before")
+    @classmethod
+    def parse_psk_enabled(cls, value: object) -> object:
+        if value == "true":
+            return True
+        if value == "false":
+            return False
+        return value
 
 
 class PeerPage(BaseModel):
