@@ -235,6 +235,54 @@ def test_filtered_page_reads_one_query_and_snapshot(http_node, http_kernel):
     assert http_kernel.observations - before == 1
 
 
+@pytest.mark.parametrize("lookup", ["get_peer", "list_peers"])
+def test_read_never_attaches_replacement_traffic_to_revoked_uuid(
+    node, monkeypatch, lookup
+):
+    original = create(node, use_psk=False).peer
+    writer = PeerService(
+        node.settings,
+        storage.Store(
+            node.store.path,
+            node.store.interface,
+            node.store.server_address,
+            lock_timeout=0,
+        ),
+        node.backend,
+    )
+
+    def replace_peer():
+        writer.delete(original.id)
+        replacement = create(
+            writer,
+            "replacement",
+            key_mode="external",
+            public_key=original.public_key,
+            use_psk=False,
+        ).peer
+        backend(writer).peers[replacement.public_key] = replace(
+            replacement.observation, transfer_rx=9876
+        )
+
+    read = getattr(node.store, lookup)
+
+    def read_then_race(*args, **kwargs):
+        records = read(*args, **kwargs)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            try:
+                pool.submit(replace_peer).result(timeout=2)
+            except StorageError as exc:
+                assert "timed out" in str(exc)
+        return records
+
+    monkeypatch.setattr(node.store, lookup, read_then_race)
+    if lookup == "get_peer":
+        result = node.get(original.id)
+    else:
+        (result,) = node.list(PeerListQuery()).items
+    assert result == original
+
+
 def test_reconcile_verifies_pending_creates_in_one_batch(node: PeerService) -> None:
     kernel = backend(node)
     pending = [

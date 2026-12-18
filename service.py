@@ -429,20 +429,24 @@ class PeerService:
             return operation
 
     def get(self, peer_id: str) -> PeerView:
-        return self._view(self._record(peer_id), self.snapshot())
+        with self._mutex, self.store.lock():
+            peer = self._record(peer_id)
+            snapshot = self.snapshot()
+        return self._view(peer, snapshot)
 
     def list(self, query: PeerListQuery) -> PeerPage:
         limit = query.limit
-        records = self.store.list_peers(
-            limit=limit + 1,
-            after=str(query.after) if query.after is not None else None,
-            name=query.name,
-            external_id=query.external_id,
-            address=str(query.address) if query.address is not None else None,
-            state=query.state,
-            psk_enabled=query.psk_enabled,
-        )
-        snapshot = self.snapshot()
+        with self._mutex, self.store.lock():
+            records = self.store.list_peers(
+                limit=limit + 1,
+                after=str(query.after) if query.after is not None else None,
+                name=query.name,
+                external_id=query.external_id,
+                address=str(query.address) if query.address is not None else None,
+                state=query.state,
+                psk_enabled=query.psk_enabled,
+            )
+            snapshot = self.snapshot()
         return PeerPage(
             items=[self._view(record, snapshot) for record in records[:limit]],
             next_cursor=records[limit - 1].id if len(records) > limit else None,
@@ -455,20 +459,24 @@ class PeerService:
         return operation
 
     def template(self, peer_id: str) -> str:
-        peer = self._record(peer_id)
+        with self._mutex, self.store.lock():
+            peer = self._record(peer_id)
+            server_key = self.snapshot().public_key
         return client_config(
             self.settings,
             peer.address,
-            self.snapshot().public_key,
+            server_key,
             "<YOUR_PRIVATE_KEY>",
             "<YOUR_PRESHARED_KEY>" if peer.psk_digest is not None else None,
         )
 
     def server(self) -> ServerView:
-        reserved = self.store.peer_count()
+        with self._mutex, self.store.lock():
+            reserved = self.store.peer_count()
+            server_key = self.snapshot().public_key
         capacity = self.settings.pool_capacity
         return ServerView(
-            public_key=self.snapshot().public_key,
+            public_key=server_key,
             endpoint=self.settings.server_endpoint,
             interface=self.settings.interface,
             address=str(self.settings.server_address),
