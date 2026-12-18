@@ -205,7 +205,8 @@ class PeerService:
         with self._mutex, self.store.lock():
             # Observe before applying anything: an unknown inventory is never empty.
             snapshot = self.snapshot(force=True)
-            desired, pending = self.store.reconciliation_state()
+            records, pending = self.store.reconciliation_state()
+            desired = {p.public_key: p for p in records if p.wants_access}
             # Reconciliation can restore a peer before telemetry ever sees the
             # empty interface. Changing an existing peer in place keeps counters.
             changes = [key for key in snapshot.peers if key not in desired]
@@ -247,6 +248,9 @@ class PeerService:
             except StorageError:
                 storage_error = True
             self.store.finish_reconciliation(completed, errors)
+            self.store.confirm_access(
+                [p for p in records if p.access_pending and snapshot.matches(p)]
+            )
             if storage_error:
                 raise StorageError("Cannot reconcile stored PSK")
             if changes and (
@@ -262,7 +266,7 @@ class PeerService:
             snapshot = self.snapshot(force=True)
             return (
                 records is not None
-                and len(snapshot.peers) == len(records)
+                and len(snapshot.peers) == sum(p.wants_access for p in records)
                 and all(snapshot.is_applied(record) for record in records)
             )
 
@@ -380,20 +384,36 @@ class PeerService:
     def change_psk(self, peer_id: str, preparation_id: UUID | None) -> PeerView:
         with self._mutex, self.store.lock():
             self._active_peer(peer_id)
-            peer = self.store.request_psk(peer_id, preparation_id)
-            try:
+            return self._apply_peer_change(
+                self.store.request_psk(peer_id, preparation_id)
+            )
+
+    def change_access(self, peer_id: str, *, suspend: bool) -> PeerView:
+        with self._mutex, self.store.lock():
+            peer = self.store.request_access(peer_id, suspend=suspend)
+            return self._apply_peer_change(peer)
+
+    def _apply_peer_change(self, peer: PeerRecord) -> PeerView:
+        """Verify a committed PSK or access change against a fresh observation."""
+        try:
+            snapshot = self.snapshot(force=True)
+            if not snapshot.matches(peer):
+                if peer.public_key not in snapshot.peers:
+                    self.store.mark_absent([peer.id])
+                self._write_peer(peer.public_key, peer if peer.wants_access else None)
                 snapshot = self.snapshot(force=True)
-                if not snapshot.matches(peer):
-                    if peer.public_key not in snapshot.peers:
-                        self.store.mark_absent([peer.id])
-                    self._write_peer(peer.public_key, peer)
-                    snapshot = self.snapshot(force=True)
-                if peer.psk_pending and snapshot.matches(peer):
+            if snapshot.matches(peer):
+                if peer.psk_pending:
                     peer = self.store.confirm_psk(peer)
-                return self._view(peer, snapshot)
-            except ControlPlaneError:
-                # The change is durable. Poll the peer while reconciliation retries.
-                return self._view(peer, None)
+                elif peer.access_pending:
+                    self.store.confirm_access([peer])
+                    peer = replace(
+                        peer, state="active" if peer.wants_access else "suspended"
+                    )
+            return self._view(peer, snapshot)
+        except ControlPlaneError:
+            # The change is durable. Poll the peer while reconciliation retries.
+            return self._view(peer, None)
 
     def delete(self, peer_id: str) -> OperationRecord:
         with self._mutex, self.store.lock():

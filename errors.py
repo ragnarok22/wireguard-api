@@ -52,6 +52,16 @@ class PeerDeletingError(ConflictError):
     default_detail = "Cannot edit a peer being deleted"
 
 
+class PeerCreationPendingError(ConflictError):
+    code = "peer_creation_pending"
+    default_detail = "Wait for peer creation to complete before changing access"
+
+
+class AccessChangePendingError(ConflictError):
+    code = "access_change_pending"
+    default_detail = "An opposite access change is pending for this peer"
+
+
 class IdempotencyKeyMismatchError(ConflictError):
     code = "idempotency_key_mismatch"
     default_detail = "Idempotency key was used for a different request"

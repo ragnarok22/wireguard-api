@@ -627,7 +627,14 @@ def test_openapi_exact_response_models_and_error_schema(app: FastAPI) -> None:
                 ] == {"$ref": "#/components/schemas/ErrorResponse"}
     assert "content" not in paths["/v1/peers/{peer_id}"]["delete"]["responses"]["204"]
     peer = schema["components"]["schemas"]["PeerView"]["properties"]
-    assert peer["state"]["enum"] == ["pending", "active", "deleting"]
+    assert peer["state"]["enum"] == [
+        "pending",
+        "active",
+        "deleting",
+        "suspending",
+        "suspended",
+        "resuming",
+    ]
     assert set(peer) == {
         "id",
         "name",

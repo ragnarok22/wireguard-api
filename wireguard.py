@@ -37,6 +37,8 @@ class Snapshot:
     psk_digests: dict[str, bytes] = field(default_factory=dict, repr=False)
 
     def matches(self, record: PeerRecord) -> bool:
+        if not record.wants_access:
+            return record.public_key not in self.peers
         stats = self.peers.get(record.public_key)
         return (
             stats is not None
@@ -46,7 +48,9 @@ class Snapshot:
 
     def is_applied(self, record: PeerRecord) -> bool:
         return (
-            record.state == "active" and not record.psk_pending and self.matches(record)
+            record.state in ("active", "suspended")
+            and not record.psk_pending
+            and self.matches(record)
         )
 
 
