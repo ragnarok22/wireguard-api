@@ -18,7 +18,6 @@ from errors import (
     IdempotencyPeerRevokedError,
     InputError,
     NotFoundError,
-    PeerNotActiveError,
     PskAlreadyEnabledError,
     PskAlreadyPreparedError,
     PskChangePendingError,
@@ -391,15 +390,10 @@ class PeerService:
             peer = self.store.update_metadata(peer_id, request)
             return self._stored_view(peer)
 
-    def _active_peer(self, peer_id: str) -> PeerRecord:
-        peer = self._record(peer_id)
-        if peer.state != "active":
-            raise PeerNotActiveError()
-        return peer
-
     def prepare_psk(self, peer_id: str) -> PskPreparation:
         with self.store.lock():
-            peer = self._active_peer(peer_id)
+            peer = self._record(peer_id)
+            peer.require_active()
             if peer.psk_status == "prepared":
                 raise PskAlreadyPreparedError()
             if peer.psk_status == "enabled":
@@ -417,7 +411,6 @@ class PeerService:
 
     def change_psk(self, peer_id: str, preparation_id: UUID | None) -> PeerView:
         with self.store.lock():
-            self._active_peer(peer_id)
             return self._apply_peer_change(
                 self.store.request_psk(peer_id, preparation_id)
             )

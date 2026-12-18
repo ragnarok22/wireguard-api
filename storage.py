@@ -27,6 +27,7 @@ from errors import (
     NotFoundError,
     PeerCreationPendingError,
     PeerDeletingError,
+    PeerNotActiveError,
     PskChangePendingError,
     PskPreparationMismatchError,
     PublicKeyAlreadyExistsError,
@@ -69,6 +70,10 @@ class PeerRecord:
     @property
     def wants_access(self) -> bool:
         return self.state in ("pending", "active", "resuming")
+
+    def require_active(self) -> None:
+        if self.state != "active":
+            raise PeerNotActiveError()
 
 
 @dataclass(frozen=True, slots=True)
@@ -386,6 +391,20 @@ class Store:
         row = connection.execute(_PEER_QUERY + " WHERE p.id = ?", (peer_id,)).fetchone()
         return None if row is None else PeerRecord(*row)
 
+    @classmethod
+    def _require_peer(cls, db: sqlite3.Connection, peer_id: str) -> PeerRecord:
+        peer = cls._get_peer(db, peer_id)
+        if peer is None:
+            raise NotFoundError("Peer not found")
+        return peer
+
+    @classmethod
+    def _editable_peer(cls, db: sqlite3.Connection, peer_id: str) -> PeerRecord:
+        peer = cls._require_peer(db, peer_id)
+        if peer.state == "deleting":
+            raise PeerDeletingError()
+        return peer
+
     def get_peer(self, id: str) -> PeerRecord | None:
         with self._connection() as connection:
             return self._get_peer(connection, id)
@@ -580,11 +599,7 @@ class Store:
     def update_metadata(self, peer_id: str, patch: PeerMetadata) -> PeerRecord:
         changes = patch.model_dump(exclude_unset=True)
         with self._connection(write=True) as db:
-            peer = self._get_peer(db, peer_id)
-            if peer is None:
-                raise NotFoundError("Peer not found")
-            if peer.state == "deleting":
-                raise PeerDeletingError()
+            peer = self._editable_peer(db, peer_id)
             updated = replace(
                 peer,
                 name=changes.get("name", peer.name),
@@ -674,6 +689,7 @@ class Store:
     def request_psk(self, peer_id: str, preparation_id: UUID | None) -> PeerRecord:
         """Persist the desired change first. An old activation cannot undo removal."""
         with self._connection(write=True) as connection:
+            self._require_peer(connection, peer_id).require_active()
             if preparation_id is not None:
                 result = connection.execute(
                     "UPDATE peer_psks SET status = CASE WHEN status = 'prepared' "
@@ -693,10 +709,7 @@ class Store:
                     (peer_id,),
                 )
             # Read the desired state before commit so a failed read rolls back intent.
-            peer = self._get_peer(connection, peer_id)
-            if peer is None:
-                raise NotFoundError("Peer not found")
-            return peer
+            return self._require_peer(connection, peer_id)
 
     def confirm_psk(self, peer: PeerRecord) -> PeerRecord:
         self.confirm_psks([peer])
@@ -737,11 +750,7 @@ class Store:
     def request_access(self, peer_id: str, *, suspend: bool) -> PeerRecord:
         """Serialize with deletion and PSK changes; retries keep the same intent."""
         with self._connection(write=True) as db:
-            peer = self._get_peer(db, peer_id)
-            if peer is None:
-                raise NotFoundError("Peer not found")
-            if peer.state == "deleting":
-                raise PeerDeletingError()
+            peer = self._editable_peer(db, peer_id)
             if peer.state == "pending":
                 raise PeerCreationPendingError()
             if peer.psk_pending:
@@ -775,9 +784,7 @@ class Store:
 
     def request_delete(self, peer_id: str) -> OperationRecord:
         with self._connection(write=True) as connection:
-            peer = self._get_peer(connection, peer_id)
-            if peer is None:
-                raise NotFoundError("Peer not found")
+            peer = self._require_peer(connection, peer_id)
             if peer.state == "deleting":
                 row = connection.execute(
                     "SELECT * FROM operations WHERE peer_id = ? "
