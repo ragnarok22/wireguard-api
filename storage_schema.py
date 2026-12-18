@@ -117,9 +117,9 @@ def _version(db: sqlite3.Connection) -> int:
             ).fetchone()
             if index != (_EXTERNAL_ID_INDEX,):
                 raise StorageError(_UNRECOGNIZED)
-            version = (
-                _V4_PEER_COLUMNS, _V5_PEER_COLUMNS, _V6_PEER_COLUMNS
-            ).index(columns) + 4
+            version = (_V4_PEER_COLUMNS, _V5_PEER_COLUMNS, _V6_PEER_COLUMNS).index(
+                columns
+            ) + 4
         elif columns != _COLUMNS[table].split():
             raise StorageError(_UNRECOGNIZED)
     return version
