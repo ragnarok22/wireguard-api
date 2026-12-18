@@ -7,17 +7,8 @@ from ipaddress import IPv4Interface
 from pathlib import Path
 
 from errors import StorageError
-from keys import validate_nonzero_key
+from keys import unique_fields, validate_nonzero_key
 from networking import client_address
-
-
-def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    result: dict[str, object] = {}
-    for name, value in pairs:
-        if name in result:
-            raise ValueError("Duplicate legacy JSON key")
-        result[name] = value
-    return result
 
 
 def read_legacy(path: Path | None, server: IPv4Interface) -> list[tuple[str, str]]:
@@ -34,7 +25,7 @@ def read_legacy(path: Path | None, server: IPv4Interface) -> list[tuple[str, str
     except OSError, UnicodeError:
         raise StorageError("Cannot read legacy inventory") from None
     try:
-        inventory = json.loads(text, object_pairs_hook=_unique_object)
+        inventory = json.loads(text, object_pairs_hook=unique_fields)
         if not isinstance(inventory, dict):
             raise ValueError("Expected a legacy inventory object")
         peers: list[tuple[str, str]] = []

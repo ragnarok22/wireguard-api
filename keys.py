@@ -1,4 +1,4 @@
-"""WireGuard keys are canonical Base64-encoded 32-byte values."""
+"""WireGuard key validation and safe handling of node identity files."""
 
 import base64
 import os
@@ -9,6 +9,14 @@ from contextlib import contextmanager
 from pathlib import Path
 
 _ZERO_KEY = base64.b64encode(bytes(32)).decode("ascii")
+
+
+def unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """Reject duplicate JSON fields at every level of a node identity file."""
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("Duplicate JSON field")
+    return fields
 
 
 def validate_key(value: str) -> str:

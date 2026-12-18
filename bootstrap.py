@@ -13,6 +13,7 @@ from keys import (
     read_private,
     read_private_text,
     staged_private,
+    unique_fields,
     validate_nonzero_key,
 )
 from networking import is_interface_name
@@ -77,14 +78,8 @@ def pinned_key(
 ) -> str | None:
     """Return None only for the exact pre-pin manifest."""
 
-    def fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
-        result = dict(pairs)
-        if len(result) != len(pairs):
-            raise ValueError
-        return result
-
     value = json.loads(
-        read_private_text(path, 512, repair=repair), object_pairs_hook=fields
+        read_private_text(path, 512, repair=repair), object_pairs_hook=unique_fields
     )
     if value == binding:
         return None
