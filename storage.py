@@ -851,6 +851,10 @@ class Store:
             schema.quick_check(db)
             if self._pending_count(db):
                 return None
+            # Authenticate the master without decrypting the entire inventory.
+            existing = db.execute(_KEY_QUERY + " LIMIT 1").fetchone()
+            if existing is not None:
+                unseal(load_cipher(self._master_path, repair=False), *existing)
             return tuple(starmap(PeerRecord, db.execute(_INVENTORY_QUERY)))
 
     @staticmethod

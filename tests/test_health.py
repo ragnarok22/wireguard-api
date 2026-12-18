@@ -4,8 +4,17 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
-from conftest import GENERATED, FakeWireGuard, node_settings, public_key, start_node
+from conftest import (
+    AUTH,
+    GENERATED,
+    FakeWireGuard,
+    node_settings,
+    public_key,
+    start_node,
+)
+from fastapi.testclient import TestClient
 
+import api
 import health
 from errors import StorageError, WireGuardError
 from service import PeerService
@@ -74,3 +83,49 @@ def test_failed_storage_readiness_preserves_safe_code(
     assert result.status == "not_ready"
     assert result.reason == "storage_unavailable"
     assert "private" not in result.model_dump_json()
+
+
+def test_container_detects_live_server_key_drift(tmp_path, http_kernel, monkeypatch):
+    # Keep the normal snapshot cache enabled for the template request.
+    http_node = start_node(node_settings(tmp_path), http_kernel)
+    expected = http_kernel.server_key
+    monkeypatch.setattr(api, "bootstrap", lambda settings: expected)
+    with TestClient(
+        api.create_app(service=http_node, bootstrap_network=True)
+    ) as client:
+        peer = http_node.create(GENERATED, "first").peer
+        assert client.get("/readyz").status_code == 200
+        http_kernel.server_key = public_key(42)
+        result = client.get("/readyz")
+        assert result.status_code == 503
+        assert result.json()["reason"] == "wireguard_unavailable"
+        assert client.get("/livez").status_code == 200
+        path = f"/v1/peers/{peer.id}/config-template"
+        assert client.get(path, headers=AUTH).status_code == 503
+        http_kernel.server_key = expected
+        assert client.get("/readyz").status_code == 200
+
+
+@pytest.mark.parametrize("damage", ["missing", "changed"])
+def test_readiness_authenticates_psk_master_without_repair(
+    http_node, http_kernel, damage
+):
+    http_node.create(GENERATED, "first")
+    master = http_node.settings.data_dir / "psk_master.key"
+    original = master.read_bytes()
+    if damage == "missing":
+        master.unlink()
+    else:
+        master.write_text(public_key(9))
+        master.chmod(0o400)
+    events = list(http_kernel.events)
+    result = health.readiness(http_node)
+    assert result.status == "not_ready" and result.reason == "storage_unavailable"
+    assert http_kernel.events == events
+    assert master.exists() == (damage == "changed")
+    if damage == "changed":
+        assert master.stat().st_mode & 0o777 == 0o400
+        master.chmod(0o600)
+    master.write_bytes(original)
+    master.chmod(0o600)
+    assert http_node.is_ready()

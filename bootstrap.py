@@ -154,8 +154,8 @@ def _identity(settings: Settings, commands: NetworkCommands) -> tuple[str, str]:
         raise ControlPlaneError("Invalid or inaccessible bootstrap identity") from None
 
 
-def bootstrap(settings: Settings) -> None:
-    """Ensure the configured identity and network, repairing partial startup.
+def bootstrap(settings: Settings) -> str:
+    """Configure the network and return the validated server public key.
 
     The volume pins interface, address and public key. Intentional migrations
     require an explicit volume migration rather than silently rekeying or moving
@@ -220,6 +220,7 @@ def bootstrap(settings: Settings) -> None:
     for rule in forwarding_rules(settings, egress):
         if not commands.matches(rule):
             commands.run(rule.command("-A" if rule.enabled else "-D"))
+    return public
 
 
 def egress_device(

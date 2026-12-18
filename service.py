@@ -50,6 +50,7 @@ class PeerService:
         self.settings = settings
         self.store = store
         self.backend = backend
+        self.expected_server_key: str | None = None
         self.started_at = time.monotonic()
         self._mutex = threading.RLock()
         self._snapshot: Snapshot | None = None
@@ -65,6 +66,11 @@ class PeerService:
                 return self._snapshot
             self._snapshot = None
             snapshot = self.backend.snapshot()
+            if (
+                self.expected_server_key is not None
+                and snapshot.public_key != self.expected_server_key
+            ):
+                raise WireGuardError("WireGuard server public key mismatch")
             self._snapshot = snapshot
             self._observed_at = time.monotonic()
             return snapshot

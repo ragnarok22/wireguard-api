@@ -121,7 +121,9 @@ def create_app(
         configured.data_dir.mkdir(parents=True, exist_ok=True)
         with directory_lock(configured.data_dir):
             if bootstrap_network:
-                await run_in_threadpool(bootstrap, configured)
+                node.expected_server_key = await run_in_threadpool(
+                    bootstrap, configured
+                )
             async with running():
                 yield
 

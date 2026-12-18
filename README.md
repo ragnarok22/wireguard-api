@@ -1313,7 +1313,10 @@ curl --fail-with-body "$API_URL/metrics"
 
 `/livez` returns `200` with `status: "alive"` and the application version.
 `/readyz` checks the `peers.sqlite3.initialized` marker, storage integrity and
-identity, and the absence of pending operations. It verifies that a fresh
+identity, and the absence of pending operations. When PSKs exist, the probe
+authenticates one stored key to detect a missing or replaced master key. Startup
+and `doctor` check every stored PSK. The container also checks the live server
+key against the public key verified at bootstrap. The probe verifies that a fresh
 kernel inventory matches the desired peers and PSKs. An absent suspended peer
 is healthy. A pending transition or a suspended key on the interface makes the
 node unready. The probe returns `200` for
