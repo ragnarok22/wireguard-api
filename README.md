@@ -27,8 +27,9 @@ ready-to-import WireGuard configs.
 
 ## Features
 
-- **Versioned peer management:** create, list, inspect, and revoke clients through
-  the authenticated `/v1` API, using UUID peer IDs rather than public keys in URLs.
+- **Versioned peer management:** create, list, inspect,
+  [suspend and resume](#suspend-and-resume-a-peer), or revoke clients through
+  the authenticated `/v1` API using UUID peer IDs.
 - **IPv4 client allocation:** one address per peer from the node's `/16`–`/30`
   pool, with generated keys or a client-supplied public key.
 - **Client configuration:** generated credentials and a complete configuration
@@ -37,7 +38,7 @@ ready-to-import WireGuard configs.
   default. [Migrate existing clients individually](#migrate-an-existing-peer-to-a-psk)
   when they are ready to switch.
 - **Durable operations:** SQLite records desired state before kernel changes;
-  reconciliation retries pending work and restores peers after recreation.
+  reconciliation retries pending work and respects suspensions after recreation.
 - **Monitoring:** separate public liveness and readiness probes, plus Prometheus
   request, availability, pending-operation, traffic, and handshake metrics.
 - **Local administration:** encrypted live backups, offline verification,
@@ -251,8 +252,8 @@ private keys are never persisted. Use the [local CLI](#local-administration)
 for live backups. Stop the service before copying the directory directly.
 
 Startup and backup verification check the SQLite schema, peer IDs, addresses,
-pending operations, PSK state and traffic counters. Each pending operation must
-match its reserved peer, key and address. Completed and cancelled operations
+pending operations, access and PSK states, and traffic counters. Each pending
+operation must match its reserved peer, key and address. Completed and cancelled operations
 remain in the history after revocation. If a check fails, preserve the data
 directory and run `./wireguard-api doctor` before attempting recovery.
 
@@ -307,8 +308,8 @@ pause briefly while the tool takes a consistent SQLite snapshot and copies the
 matching identity and keys. Compression and encryption run after releasing the
 write lock. The archive includes:
 
-- SQLite state, including committed WAL changes, peer metadata, operation and
-  idempotency history, usage totals and `peers.sqlite3.initialized`.
+- SQLite state, including committed WAL changes, suspensions, peer metadata,
+  operation and idempotency history, usage totals and `peers.sqlite3.initialized`.
 - `bootstrap.json`, `server_private.key`, and any `psk_master.key` or legacy
   `peers.json`. The legacy file stays inactive.
 - An encrypted manifest with UTC time, format, application and schema versions,
@@ -318,7 +319,7 @@ Format 1 uses Argon2id (64 MiB, three passes, four lanes, random salt) and
 AES-256-GCM with a fresh nonce. Verification authenticates the archive before
 reading tar entries, checks file digests, server identity, SQLite integrity,
 foreign keys and every stored PSK. It requires the exact producing application
-version and SQLite schema 4. To verify elsewhere without `.env` or a node,
+version and SQLite schema 5. To verify elsewhere without `.env` or a node,
 use `./wireguard-api backup verify backups/node.tar.enc --image IMAGE` with
 the matching image already available locally.
 
@@ -354,10 +355,10 @@ success. If that check fails after the swap, keep the service stopped and
 inspect both directories and the Docker bind mount before starting the node.
 The CLI leaves the service stopped. Never run both copies of a node.
 
-**A previous backup can reactivate revoked peers.** Keep public UDP and
+**An older backup can reactivate revoked or suspended peers.** Keep public UDP and
 management access restricted while validating the restored node. Recreate
 the container with the intended image, check identity and peer history, and
-reapply any revocations since the backup before reopening access.
+reapply any subsequent suspensions and revocations before reopening access.
 
 ```bash
 docker compose up -d --no-build --force-recreate app
@@ -388,11 +389,12 @@ that deployment. Other releases/configurations need an inventory and identity
 review first; arbitrary linuxserver wg-quick configurations are not an automatic
 upgrade path.
 
-Startup transactionally upgrades SQLite formats 1–3 to `metadata.version = 4`.
-Existing peers, including legacy JSON imports, start with `name`, `description`
-and `external_id` set to `null`. UUIDs, addresses, client configurations and
-idempotency records are preserved. Versions 2 and 3 retain their PSKs; version 1
-and legacy JSON peers start **without** a PSK. Version 3 retains usage totals.
+Startup transactionally upgrades SQLite formats 1–4 to `metadata.version = 5`.
+The upgrade preserves access, UUIDs, addresses, client configurations, pending
+operations and idempotency records. Version 4 retains peer metadata; earlier
+versions and legacy JSON imports start with `name`, `description` and
+`external_id` set to `null`. Versions 2–4 retain their PSKs; version 1 and
+legacy JSON peers start **without** a PSK. Versions 3 and 4 retain usage totals.
 For older formats, accounting starts with the first successful sample.
 
 Take an offline checkpoint before upgrading. Older images require pre-upgrade
@@ -537,9 +539,9 @@ docker compose up -d --no-build --force-recreate app
 
 The checkpoint defines the recovery point: later creations, deletions and
 idempotency records are not in that backup. A peer deleted **before** the
-checkpoint must stay deleted. Before reopening management/UDP access, reconcile
-any revocations made **after** it; restoring an older checkpoint can otherwise
-bring those credentials back. Client private keys cannot be recovered from a
+checkpoint must stay deleted. Before reopening management/UDP access, reapply
+any suspensions and revocations made **after** the checkpoint. Otherwise, old
+credentials may work again. Client private keys cannot be recovered from a
 server backup. Lost generated client credentials require revocation and a new
 creation with a new idempotency key.
 
@@ -681,6 +683,8 @@ OpenAPI documentation is available at `/docs` and `/redoc`, with the schema at
 | `POST` | `/v1/peers` | Create a generated-key or external-key peer with `Idempotency-Key`. |
 | `GET` | `/v1/peers/{peer_id}` | Inspect a UUID peer, its state, and whether it is applied. |
 | `PATCH` | `/v1/peers/{peer_id}` | [Edit peer metadata](#peer-metadata) without changing tunnel access. |
+| `POST` | `/v1/peers/{peer_id}/suspend` | [Suspend access](#suspend-and-resume-a-peer) and keep the client profile and address. |
+| `POST` | `/v1/peers/{peer_id}/resume` | Restore access with the existing profile. |
 | `GET` | `/v1/peers/{peer_id}/stats` | [Persistent traffic totals, current rates, last handshake and activity](#persistent-per-peer-statistics) for one UUID. |
 | `GET` | `/v1/peers/{peer_id}/config-template` | Full template with placeholders for client secrets. |
 | `POST` | `/v1/peers/{peer_id}/psk/prepare` | Prepare a one-time configuration for an active peer without a PSK. |
@@ -871,10 +875,10 @@ curl --fail-with-body -X PATCH "$API_URL/v1/peers/$PEER_ID" \
 The request needs no `Idempotency-Key` and accepts only the three metadata
 fields above. Empty objects and unknown fields
 return `422`. Edits are atomic and leave the UUID, address, keys, traffic
-counters and tunnel access unchanged. You can edit pending and active peers,
+counters and tunnel access unchanged. You can edit any peer until deletion begins,
 even when WireGuard is unavailable (`observation: null`, `applied: false`).
 
-Pending, active and deleting peers reserve their non-null `external_id`.
+All registered peers reserve their non-null `external_id`, including suspended peers.
 Concurrent claims have one winner; duplicates return `409`
 (`external_id_already_reserved`). Clearing or replacing an ID releases it
 immediately. Once deletion begins, edits return `409` (`peer_deleting`) and
@@ -929,10 +933,16 @@ curl --fail-with-body "$API_URL/v1/peers/$PEER_ID" \
 
 The list is `{"items": [...], "next_cursor": "<UUID>"}`; `next_cursor` is null
 on the last page. Pass it as `after` on the next request. `limit` defaults to
-`50` and accepts `1`–`100`. Peer states are `pending`, `active`, and `deleting`.
-`psk_enabled` reflects the desired state. `applied` requires an active peer,
-the exact kernel address and PSK (or its absence), and no pending PSK change;
-`observation` contains live endpoint, traffic, handshake, and keepalive data.
+`50` and accepts `1`–`100`. `psk_enabled` reflects the desired configuration.
+`observation` contains endpoint, traffic, handshake and keepalive data when
+the peer is present in WireGuard. `applied` indicates verified agreement
+with the requested state:
+
+| Peer `state` | When `applied` is true |
+| --- | --- |
+| `active` | The public key, `/32` and PSK (or absence of a PSK) match, with no pending PSK change. |
+| `suspended` | The public key is absent from WireGuard. |
+| `pending`, `suspending`, `resuming`, `deleting` | Never while the change is pending. |
 
 For a non-null cursor returned by the previous page:
 
@@ -954,6 +964,50 @@ This returns JSON with a `config` string containing both `[Interface]` and
 locally with your retained client private key before import. For PSK-enabled
 peers, also replace `<YOUR_PRESHARED_KEY>` with your saved PSK. Templates
 never reveal either secret.
+
+### Suspend and resume a peer
+
+Use a suspension to temporarily block a client. The server keeps the UUID,
+address reservation, public key, encrypted PSK, metadata and recorded usage.
+Keep the original client profile. Neither action issues credentials or requires
+a request body or `Idempotency-Key`.
+
+```bash
+curl --fail-with-body -i -X POST "$API_URL/v1/peers/$PEER_ID/suspend" \
+  -H "X-API-Token: $API_TOKEN"
+```
+
+**Confirm the block before relying on it.** A `200` returns the peer with
+`state: "suspended"`, `applied: true` and `observation: null`. A `202` means
+the intent is durable but traffic may still pass. On `202` for either action, follow
+`Location: /v1/peers/<UUID>` after `Retry-After: 5` seconds and check both
+`state` and `applied`. Access changes are tracked on the peer; the original
+creation operation retains its result.
+
+```bash
+curl --fail-with-body "$API_URL/v1/peers/$PEER_ID" \
+  -H "X-API-Token: $API_TOKEN" | jq '{state, applied}'
+```
+
+Reconciliation keeps the peer off the interface across restarts and container
+recreation. To restore the same profile:
+
+```bash
+curl --fail-with-body -i -X POST "$API_URL/v1/peers/$PEER_ID/resume" \
+  -H "X-API-Token: $API_TOKEN"
+```
+
+Wait for `state: "active"` and `applied: true` before testing client traffic.
+WireGuard may need a fresh handshake. While either change is pending
+(`suspending` or `resuming`), repeating the same action retries it. Once
+complete, repeating it verifies the requested state and repairs any drift.
+If verification fails, the response is `202` with `applied: false`.
+
+The opposite action during a transition returns `409`, as do access changes
+during creation, PSK activation/removal or deletion. An unused PSK preparation
+survives suspension; PSK edits require an active peer. `DELETE /v1/peers/{peer_id}`
+supersedes even a pending resume and releases reservations and usage only after
+verified revocation. Both actions return `404` for a missing UUID.
 
 ### Migrate an existing peer to a PSK
 
@@ -1053,13 +1107,15 @@ these codes for specific actions:
 | `address_already_reserved` | The requested IP is reserved. Choose a free IP or omit `address`. |
 | `public_key_already_exists` | A peer already uses this public key. Check the existing peer before creating another. |
 | `external_id_already_reserved` | Another peer reserves this ID. Choose another ID, clear the existing assignment or wait for verified revocation. |
-| `peer_deleting` | Metadata is locked during deletion. Poll the deletion operation for completion. |
+| `peer_deleting` | Metadata and access are locked during deletion. Poll the deletion operation for completion. |
+| `peer_creation_pending` | Wait for creation to complete before suspending or resuming. |
+| `access_change_pending` | Wait for the current suspension or resume to finish before requesting the opposite action. |
 | `idempotency_key_mismatch` | The key was used with a different request. Retry with the original body or use a new key for a new request. |
 | `idempotency_peer_revoked` | The original peer is deleting or revoked. Wait for revocation to finish and use a new key for a replacement. |
 | `peer_not_active` | PSK changes require an active peer. Check the peer's `state`. |
 | `psk_already_prepared` | A preparation exists. Activate it or discard it before preparing another. |
 | `psk_already_enabled` | The peer already has a PSK. Keep the existing configuration or disable it before preparing another. |
-| `psk_change_pending` | A PSK activation or removal is still pending. Poll the peer until `applied` is true before preparing another PSK. |
+| `psk_change_pending` | Poll until PSK activation or removal is applied before changing access or preparing another PSK. |
 | `psk_preparation_mismatch` | The `preparation_id` cannot activate a PSK for this peer. Check the peer and preparation IDs. |
 
 Other codes include `http_error` (`401`/`403` and routing errors), `invalid_input`
@@ -1068,7 +1124,7 @@ Other codes include `http_error` (`401`/`403` and routing errors), `invalid_inpu
 Details are safe: validation errors identify fields without echoing submitted
 values, and backend failures do not expose subprocess output or credentials.
 A failure before durable acceptance returns an error; a durable mutation that
-needs retry returns `202` with its operation (or the peer for PSK changes).
+needs retry returns `202` with its operation (or the peer for PSK and access changes).
 
 ## Health and monitoring
 
@@ -1083,8 +1139,10 @@ curl --fail-with-body "$API_URL/v1/system" -H "X-API-Token: $API_TOKEN"
 
 `GET /v1/stats` returns:
 
-- `peers`: registered counts by `active`/`pending`/`deleting`, verified-applied,
-  observed, and unmanaged counts. A deleting peer still reserves its address.
+- `peers`: `registered` counts all peers across `pending`, `active`, `suspending`,
+  `suspended`, `resuming` and `deleting`. `applied` includes verified suspensions.
+  `observed` counts keys installed in WireGuard, `unmanaged` counts unknown keys,
+  and `suspended_present` counts suspended keys unexpectedly installed.
 - `handshakes`: `recent`, `never`, `latest_at`, and `window_seconds`. The recent
   window defaults to 180 seconds; set `?handshake_window_seconds=60` to change it
   within `1`–`3600`. Recent handshakes indicate activity, not guaranteed connectivity.
@@ -1095,7 +1153,7 @@ curl --fail-with-body "$API_URL/v1/system" -H "X-API-Token: $API_TOKEN"
   peers and can reset. For cumulative usage across restarts, see
   [per-peer statistics](#persistent-per-peer-statistics).
 - `pool`: network, capacity, reserved addresses, and available addresses.
-- `pending_operations` counts pending creates, revocations and PSK changes.
+- `pending_operations` counts pending creates, revocations, access and PSK changes.
   Preparing a PSK alone does not count as a pending change. The response
   also includes the application version and process uptime.
 
@@ -1174,6 +1232,9 @@ Example `200 OK` with `Cache-Control: no-store`:
   are `0` when idle and `null` on startup, after a reset or sampling failure,
   or while the peer is absent from the interface. Other peers joining or leaving
   do not interrupt these rates. An absent peer retains its totals and timestamps.
+  Suspension clears the raw counter baselines, so even a resume between samples
+  starts a new measurement interval. Traffic after the last sample and before
+  removal can be missed. `recently_active` can remain true until the window expires.
 
 Polling reads the latest published sample and checks that the UUID still exists.
 It never runs `wg` or increments counters. A new peer awaiting its first sample,
@@ -1206,7 +1267,9 @@ curl --fail-with-body "$API_URL/metrics"
 `/livez` returns `200` with `status: "alive"` and the application version.
 `/readyz` checks the `peers.sqlite3.initialized` marker, storage integrity and
 identity, and the absence of pending operations. It verifies that a fresh
-kernel inventory matches the desired peers and PSKs. It returns `200` for
+kernel inventory matches the desired peers and PSKs. An absent suspended peer
+is healthy. A pending transition or a suspended key on the interface makes the
+node unready. The probe returns `200` for
 `ready`, or `503` for `not_ready`, with `version`, `uptime_seconds`, `interface`,
 and a nullable safe `reason`. Runtime backend failure keeps liveness available
 while readiness is `503` and reconciliation retries. Invalid settings, bootstrap
@@ -1217,7 +1280,9 @@ Scrape `/metrics` every 15–30 seconds. It exposes:
 - `wireguard_api_requests_total`
 - `wireguard_api_request_duration_seconds`
 - `wireguard_available`
-- `wireguard_peers_total`
+- `wireguard_peers_total` (installed peers)
+- `wireguard_suspended_peers` (confirmed suspensions)
+- `wireguard_suspended_peers_present` (suspended keys on the interface; expect zero)
 - `wireguard_pending_operations`
 - `wireguard_peer_transfer_rx_bytes`
 - `wireguard_peer_transfer_tx_bytes`
@@ -1225,7 +1290,7 @@ Scrape `/metrics` every 15–30 seconds. It exposes:
 
 HTTP labels use route templates, not individual UUIDs; monitoring requests are
 excluded. Per-peer labels are public keys. Unavailable observations are not
-reported as an empty healthy inventory: availability is `0`, peer count is
+reported as an empty healthy inventory: availability is `0`, peer counts are
 `NaN`, and stale peer series are removed. Pending count is `-1` if unavailable.
 
 Each scrape also reads the current WireGuard interface MTU from sysfs and
@@ -1404,7 +1469,8 @@ continue with reconciliation below; bootstrap itself does not restore inventory.
    unmanaged peers are removed and managed `/32` assignments and PSKs repaired. Editing
    `peers.json`, `/config/wg_confs`, or manually running `wg set` does not change
    desired state. There is no manual reconciliation HTTP endpoint.
-4. Poll until the operation is `complete` and readiness is `200`. For deletion,
+4. Poll until the operation is `complete` and readiness is `200`. For access and
+   PSK changes, poll the peer for the requested state and `applied: true`. For deletion,
    verify the peer is absent and its connected client loses access. A superseded
    create can finish as `cancelled`; inspect the deletion operation to establish
    revocation. Addresses remain reserved during pending deletion.
@@ -1459,7 +1525,7 @@ replacement; repeatedly using new request keys can consume the pool.
 
 After recovery, verify readiness, server identity, exact peer addresses, completed
 deletions and an existing client's handshake/DNS/tunneled traffic. Restore returns
-to the checkpoint's recovery point: apply post-checkpoint revocations before
+to the checkpoint's recovery point: apply later suspensions and revocations before
 reopening access, and retain credential-free idempotency/operation history.
 These restore/rollback and read-only/corrupt/incompatible-schema recovery paths
 are exercised by the [lifecycle container checks](#container-checks).
@@ -1477,8 +1543,8 @@ curl --fail-with-body "$API_URL/v1/peers?limit=100" \
 
 Capacity is the subnet's address count minus network, broadcast, and server
 addresses: `/24` allows `253` clients; `/30` allows `1`. `reserved` includes
-pending, active, and deleting peers; `available` must increase only after verified
-revocation. Paginate through all peers and identify unwanted allocations,
+every registered peer, including suspended peers. Only verified revocation frees
+an address. Paginate through all peers and identify unwanted allocations,
 including creations whose generated response was lost.
 
 Revoke a selected unwanted peer through the API using its UUID:
@@ -1595,7 +1661,9 @@ and checks aggregate rates, per-peer rates and CPU/RAM usage on a server limited
 to 0.5 CPU and 256 MiB. After recreation, it verifies that per-peer totals continue
 increasing with traffic. It also checks deletion, preserved server identity,
 repaired `0600` key permissions and cleanup of temporary key files.
-Finally, it revokes the connected client while continuous HTTP
+It suspends the connected client, verifies that continuous HTTP requests fail
+across another server recreation, then resumes access and checks traffic and
+accounting with the original profile. Finally, it revokes the client while HTTP
 requests are running, requires repeated failures with no recovered access, and
 checks that the target remains available. It has a 300-second overall deadline
 and cleans up its containers, both networks, and volume on success or failure.

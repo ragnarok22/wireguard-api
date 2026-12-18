@@ -466,14 +466,81 @@ def smoke_test(image: str) -> None:
         wait_for(nat_traffic, "restored peer tunnel HTTP/NAT", 30)
         wait_for(dns_traffic, "restored peer DNS", 30)
 
-        def usage_increased() -> bool:
+        def usage_increased(baseline: dict) -> bool:
             status, content = request(usage_path)
             usage = json.loads(content)
             return status == 200 and all(
-                usage[field] > restored_usage[field] for field in totals
+                usage[field] > baseline[field] for field in totals
             )
 
-        wait_for(usage_increased, "continued accounting after recreation", 15)
+        wait_for(
+            lambda: usage_increased(restored_usage),
+            "continued accounting after recreation",
+            15,
+        )
+
+        def assert_blocked(reason: str) -> None:
+            # A disconnected server or a missing route would also stop traffic.
+            assert "dev wgc" in command("exec", client, "ip", "route", "get", target_ip)
+            assert smoke.http_source(name, target_ip) == server_ip
+            wait_for(
+                lambda: traffic_state()["consecutive_failures"] >= 3,
+                f"client traffic to fail {reason}",
+                20,
+            )
+            blocked = traffic_state()
+            wait_for(
+                lambda: traffic_state()["attempts"] >= blocked["attempts"] + 3,
+                f"continued traffic attempts {reason}",
+                20,
+            )
+            assert traffic_state()["successes"] == blocked["successes"], (
+                f"Client regained access {reason}"
+            )
+
+        def access_applied(state: str) -> bool:
+            status, content = request(path)
+            current = json.loads(content)
+            return status == 200 and current["state"] == state and current["applied"]
+
+        usage_before_hold = json.loads(request(usage_path)[1])
+        assert request(f"{path}/suspend", "POST")[0] in (200, 202)
+        wait_for(lambda: access_applied("suspended"), "verified suspension")
+        assert public_key not in peer_keys()
+        assert_blocked("during suspension")
+        successes = traffic_state()["successes"]
+        command("rm", "--force", name)
+        start_server()
+        server_ip = smoke.ip(name, egress_network)
+        # Resolve the new endpoint while the hold is in force. From here on
+        # the client keeps running with its original profile, including PSK.
+        command("exec", client, "wg-quick", "down", "/tmp/wgc.conf")
+        configure_client()
+        command("exec", name, "iptables", "-P", "FORWARD", "DROP")
+        assert_blocked("after suspended server recreation")
+        assert traffic_state()["successes"] == successes
+        assert public_key not in peer_keys() and access_applied("suspended")
+        held = json.loads(request(path)[1])
+        for field in (
+            "id",
+            "address",
+            "public_key",
+            "external_id",
+            "name",
+            "psk_enabled",
+        ):
+            assert held[field] == edited[field]
+        assert held["observation"] is None
+        held_usage = json.loads(request(usage_path)[1])
+        assert all(held_usage[field] >= usage_before_hold[field] for field in totals)
+        assert json.loads(request("/v1/server")[1])["reserved"] == 1
+        assert request(f"{path}/resume", "POST")[0] in (200, 202)
+        wait_for(lambda: access_applied("active"), "verified reactivation")
+        wait_for(nat_traffic, "resumed HTTP/NAT with the original profile", 30)
+        assert smoke.has_handshake(name, "wgtest", public_key)
+        wait_for(
+            lambda: usage_increased(held_usage), "continued accounting after resume", 15
+        )
         before = traffic_state()
         wait_for(
             lambda: (
@@ -490,28 +557,11 @@ def smoke_test(image: str) -> None:
             "active peer revocation",
         )
         assert request(usage_path)[0] == 404
-        wait_for(
-            lambda: traffic_state()["consecutive_failures"] >= 3,
-            "revoked client's continuous HTTP traffic to fail",
-            20,
-        )
-        revoked = traffic_state()
-        wait_for(
-            lambda: traffic_state()["attempts"] >= revoked["attempts"] + 3,
-            "continued traffic attempts after revocation",
-            20,
-        )
-        assert traffic_state()["successes"] == revoked["successes"], (
-            "Revoked client regained HTTP access"
-        )
-        assert "dev wgc" in command("exec", client, "ip", "route", "get", target_ip)
-        assert smoke.http_source(name, target_ip) == server_ip, (
-            "HTTP target must remain live"
-        )
+        assert_blocked("after revocation")
         print(
             "API, limited-container resources, VPN rates, persistent peer usage, "
             "PSK migration, PSK client config, MTU, TCP MSS, handshake, DNS, "
-            "tunnel NAT and active revocation passed: "
+            "tunnel NAT, suspension across recreation, resume and revocation passed: "
             f"{image}"
         )
     except Exception:
