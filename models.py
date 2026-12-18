@@ -92,7 +92,12 @@ class PeerView(BaseModel):
     address: str
     state: PeerState
     created_at: float
-    applied: bool
+    applied: bool = Field(
+        description=(
+            "Verified WireGuard state: installed with the expected address and PSK "
+            "when active, absent when suspended. False during transitions."
+        )
+    )
     psk_enabled: bool
     observation: PeerStats | None
 
@@ -152,6 +157,12 @@ class PeerCounts(BaseModel):
     active: int
     pending: int
     deleting: int
+    suspending: int
+    suspended: int
+    resuming: int
+    suspended_present: int = Field(
+        description="Suspended peers unexpectedly present on the interface."
+    )
     applied: int
     observed: int
     unmanaged: int

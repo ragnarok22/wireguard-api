@@ -270,6 +270,12 @@ class PeerService:
                 and all(snapshot.is_applied(record) for record in records)
             )
 
+    def metrics_snapshot(self) -> tuple[Snapshot, int, frozenset[str]]:
+        with self._mutex, self.store.lock():
+            snapshot = self.snapshot()
+            pending, suspended = self.store.monitoring_state()
+            return snapshot, pending, suspended
+
     def _address(self, requested: IPv4Address | None) -> str:
         server = self.settings.server_address
         if requested is not None:

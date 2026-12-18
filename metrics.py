@@ -78,6 +78,16 @@ class Metrics:
             "Number of pending peer operations",
             registry=self.registry,
         )
+        self._suspended = Gauge(
+            "wireguard_suspended_peers",
+            "Peers with a confirmed suspension; NaN when unavailable",
+            registry=self.registry,
+        )
+        self._suspended_present = Gauge(
+            "wireguard_suspended_peers_present",
+            "Suspended peers observed on the interface; NaN when unavailable",
+            registry=self.registry,
+        )
         self._rx = Gauge(
             "wireguard_peer_transfer_rx_bytes",
             "Received bytes for WireGuard peer",
@@ -102,7 +112,12 @@ class Metrics:
     ) -> None:
         self._http.observe(method, endpoint, status_code, duration)
 
-    def render(self, snapshot: Snapshot | None, pending: int) -> bytes:
+    def render(
+        self,
+        snapshot: Snapshot | None,
+        pending: int,
+        suspended: frozenset[str] = frozenset(),
+    ) -> bytes:
         """Publish a coherent snapshot, removing unavailable or vanished peers."""
         with self._scrape_lock:
             peers = snapshot.peers if snapshot is not None else {}
@@ -115,6 +130,12 @@ class Metrics:
             self._available.set(int(snapshot is not None))
             self._peers.set(len(peers) if snapshot is not None else float("nan"))
             self._pending.set(pending)
+            self._suspended.set(
+                len(suspended) if snapshot is not None else float("nan")
+            )
+            self._suspended_present.set(
+                len(current_keys & suspended) if snapshot is not None else float("nan")
+            )
             for peer in peers.values():
                 self._rx.labels(peer.public_key).set(peer.transfer_rx)
                 self._tx.labels(peer.public_key).set(peer.transfer_tx)

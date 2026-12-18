@@ -1,6 +1,7 @@
 """Pure VPN aggregation and comparable per-peer counter sampling."""
 
 from bisect import bisect_left, bisect_right
+from collections import Counter
 from dataclasses import dataclass, field, replace
 
 from errors import TelemetryError
@@ -178,6 +179,7 @@ def aggregate(reading: StatsReading, settings: Settings) -> VpnSummary:
     observed = sample.snapshot.peers
     records = sample.records
     keys = {record.public_key for record in records}
+    counts = Counter(record.state for record in records)
     handshakes = sorted(
         peer.latest_handshake
         for peer in observed.values()
@@ -190,9 +192,16 @@ def aggregate(reading: StatsReading, settings: Settings) -> VpnSummary:
         peer_rates=reading.peer_rates,
         peers=PeerCounts(
             registered=len(records),
-            active=sum(record.state == "active" for record in records),
-            pending=sum(record.state == "pending" for record in records),
-            deleting=sum(record.state == "deleting" for record in records),
+            active=counts["active"],
+            pending=counts["pending"],
+            deleting=counts["deleting"],
+            suspending=counts["suspending"],
+            suspended=counts["suspended"],
+            resuming=counts["resuming"],
+            suspended_present=sum(
+                record.state == "suspended" and record.public_key in observed
+                for record in records
+            ),
             applied=sum(sample.snapshot.is_applied(record) for record in records),
             observed=len(observed),
             unmanaged=len(observed.keys() - keys),

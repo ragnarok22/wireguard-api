@@ -844,3 +844,11 @@ class Store:
     def pending_count(self) -> int:
         with self._connection() as db:
             return self._pending_count(db)
+
+    def monitoring_state(self) -> tuple[int, frozenset[str]]:
+        """Read pending work and confirmed holds in one SQLite snapshot."""
+        with self._connection() as db:
+            rows = db.execute(
+                "SELECT public_key FROM peers WHERE access_state = 'suspended'"
+            )
+            return self._pending_count(db), frozenset(row[0] for row in rows)
