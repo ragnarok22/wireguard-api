@@ -134,7 +134,9 @@ class BootstrapSmoke(DockerSmoke):
             assert self.request(path) == 200, f"Public probe failed: {path}"
         assert self.request("/v1/peers") == 401
         assert self.request("/v1/peers", "invalid") == 403
-        assert self.request("/v1/peers", self.token) == 200
+        marker = "private-query-smoke-marker"
+        assert self.request(f"/v1/peers?name={marker}", self.token) == 200
+        assert marker not in self.command("logs", self.server), "Logged peer filter"
         self.check_server_key(self.server)
 
     def remove(self) -> None:

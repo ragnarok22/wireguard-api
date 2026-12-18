@@ -22,7 +22,7 @@ typecheck:
 	$(UV) run --locked ty check
 
 run:
-	$(UV) run --locked uvicorn api:create_app --factory --host 127.0.0.1 --port 8008 --reload
+	$(UV) run --locked uvicorn api:create_app --factory --host 127.0.0.1 --port 8008 --reload --no-access-log
 
 test:
 	$(UV) run --locked pytest

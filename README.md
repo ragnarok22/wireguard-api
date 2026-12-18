@@ -70,6 +70,9 @@ owners of the same interface.
 The included Compose file binds the management API to **`127.0.0.1` by default**.
 Use an SSH tunnel or a restricted HTTPS reverse proxy for remote management.
 Protect API traffic: creation and PSK preparation responses carry client secrets.
+The container and `make run` disable Uvicorn access logs because query strings
+can include peer names and external IDs. Use `--no-access-log` when launching
+Uvicorn directly and omit query strings from reverse proxy logs.
 
 ### Docker Compose
 

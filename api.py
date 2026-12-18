@@ -1,4 +1,4 @@
-"""Application composition. Run with ``uvicorn api:create_app --factory``."""
+"""Run with ``uvicorn api:create_app --factory --no-access-log``."""
 
 import asyncio
 import logging
@@ -11,6 +11,7 @@ from fastapi.responses import JSONResponse, Response
 from prometheus_client import CONTENT_TYPE_LATEST
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from bootstrap import bootstrap
 from errors import ControlPlaneError
@@ -35,6 +36,41 @@ _VALIDATION_FIELDS = {
     "query": PeerListQuery.model_fields.keys()
     | {"activity_window_seconds", "handshake_window_seconds"},
 }
+
+
+class SafeErrorMiddleware:
+    """Contain HTTP failures before Starlette re-raises them to the server."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        response_started = False
+
+        async def track_start(message: Message) -> None:
+            nonlocal response_started
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, receive, track_start)
+            return
+        except Exception as exc:
+            logger.error("Unhandled control-plane error (%s)", type(exc).__name__)
+
+        # Leave incomplete streams for the server to close. Send outside the
+        # except block so a transport error cannot chain the original exception.
+        if not response_started:
+            response = JSONResponse(
+                status_code=500,
+                content={"code": "internal_error", "detail": "Internal Server Error"},
+            )
+            await response(scope, receive, send)
 
 
 async def reconciliation_loop(service: PeerService, stop: asyncio.Event) -> None:
@@ -114,6 +150,7 @@ def create_app(
     app.state.metrics = collector
     app.state.telemetry = sampler
     app.add_middleware(MetricsMiddleware, metrics=collector)
+    app.add_middleware(SafeErrorMiddleware)
     app.include_router(build_router(node, sampler))
 
     @app.exception_handler(ControlPlaneError)
@@ -154,14 +191,6 @@ def create_app(
                 "code": "invalid_input",
                 "detail": f"Invalid request: {', '.join(locations)}",
             },
-        )
-
-    @app.exception_handler(Exception)
-    async def unexpected_error(request: Request, exc: Exception) -> JSONResponse:
-        logger.error("Unhandled control-plane error (%s)", type(exc).__name__)
-        return JSONResponse(
-            status_code=500,
-            content={"code": "internal_error", "detail": "Internal Server Error"},
         )
 
     @app.get("/livez", tags=["monitoring"])

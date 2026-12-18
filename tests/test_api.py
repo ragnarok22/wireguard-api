@@ -7,12 +7,13 @@ import threading
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
 from conftest import AUTH, FakeWireGuard, assert_error, node_settings, public_key
 from fastapi import FastAPI
+from fastapi.responses import StreamingResponse
 from fastapi.testclient import TestClient
 from httpx2 import Response
 
@@ -675,7 +676,8 @@ def test_unhandled_500_logs_only_type_and_middleware_counts_failure(
     monkeypatch.setattr(
         http_node, "list", Mock(side_effect=RuntimeError("secret-token-and-key"))
     )
-    with TestClient(app, raise_server_exceptions=False) as client:
+    # A re-raised exception would be logged by Uvicorn with its original message.
+    with TestClient(app) as client:
         response = client.get("/v1/peers", headers=AUTH)
         assert_error(response, 500, "internal_error")
         assert response.json()["detail"] == "Internal Server Error"
@@ -686,6 +688,38 @@ def test_unhandled_500_logs_only_type_and_middleware_counts_failure(
             'method="GET",status_code="500"} 1.0' in client.get("/metrics").text
         )
     assert all(record.exc_info is None for record in caplog.records)
+
+
+def test_stream_failure_logs_only_type_without_restarting_response(
+    app: FastAPI, caplog: pytest.LogCaptureFixture
+) -> None:
+    def chunks() -> Iterator[bytes]:
+        yield b"partial"
+        raise RuntimeError("secret-stream-diagnostic")
+
+    @app.get("/stream")
+    async def stream() -> StreamingResponse:
+        return StreamingResponse(chunks())
+
+    with TestClient(app) as client:
+        response = client.get("/stream")
+        assert response.status_code == 200
+        assert response.content == b"partial"
+        assert (
+            'wireguard_api_requests_total{endpoint="/stream",'
+            'method="GET",status_code="500"} 1.0' in client.get("/metrics").text
+        )
+    assert "Unhandled control-plane error (RuntimeError)" in caplog.text
+    assert "secret-stream-diagnostic" not in caplog.text
+    assert all(record.exc_info is None for record in caplog.records)
+
+
+def test_http_cancellation_propagates_without_sending_an_error() -> None:
+    middleware = api.SafeErrorMiddleware(AsyncMock(side_effect=asyncio.CancelledError))
+    send = AsyncMock()
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(middleware({"type": "http"}, AsyncMock(), send))
+    send.assert_not_awaited()
 
 
 def test_openapi_exact_response_models_and_error_schema(app: FastAPI) -> None:
