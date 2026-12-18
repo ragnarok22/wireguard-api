@@ -776,6 +776,8 @@ def test_openapi_exact_response_models_and_error_schema(app: FastAPI) -> None:
         "name",
         "description",
         "external_id",
+        "dns",
+        "effective_dns",
         "public_key",
         "address",
         "state",
@@ -813,7 +815,12 @@ def test_openapi_peer_metadata_contract(app: FastAPI) -> None:
             assert null == {"type": "null"}
     patch = schemas["PeerPatch"]
     assert patch["minProperties"] == 1
-    assert set(patch["properties"]) == {"name", "description", "external_id"}
+    assert set(patch["properties"]) == {"name", "description", "external_id", "dns"}
+    for model in ("PeerCreate", "PeerPatch", "PeerView"):
+        resolver, null = schemas[model]["properties"]["dns"]["anyOf"]
+        assert resolver["format"] == "ipv4"
+        assert null == {"type": "null"}
+    assert schemas["PeerView"]["properties"]["effective_dns"]["format"] == "ipv4"
 
 
 def test_openapi_peer_query_matches_public_state_and_metadata(app: FastAPI) -> None:

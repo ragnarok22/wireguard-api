@@ -798,6 +798,8 @@ def test_deleting_record_without_intent_is_rejected(tmp_path):
         "UPDATE peers SET name = ' untrimmed '",
         "UPDATE peers SET description = ''",
         "UPDATE peers SET external_id = zeroblob(8)",
+        "UPDATE peers SET dns = 'example.org'",
+        "UPDATE peers SET dns = zeroblob(8)",
         "INSERT INTO peer_usage VALUES ('missing','0','0',NULL,NULL,NULL,NULL,0)",
         "UPDATE peers SET address = '192.0.2.2'",
         "UPDATE peers SET address = '10.0.0.2/32'",
