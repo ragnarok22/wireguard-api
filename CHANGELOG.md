@@ -19,6 +19,29 @@ All notable changes to this project will be documented in this file.
   `external_id`, `address`, `state` and `psk_enabled`. All supplied filters
   apply before UUID pagination.
 
+### Changed
+- Peer creation and idempotent retries use fewer SQLite connections.
+  Automatic IP allocation reuses the peer inventory, speeding up allocation
+  in large pools while preserving reservations for suspended peers.
+- After verified creation or deletion, peer queries reuse the WireGuard
+  snapshot until `WG_SNAPSHOT_TTL` expires. `/readyz` still checks live state.
+
+### Fixed
+- If a peer is deleted and its public key reused during a query, the response
+  can no longer pair the old peer's UUID with the new peer's traffic or status.
+- A slow peer update can no longer block `/readyz` indefinitely. The storage
+  lock timeout now covers waits for both threads and processes.
+- In the container, `/readyz` returns `503` if the live WireGuard server key
+  differs from the key verified at startup. On nodes with stored PSKs, the
+  probe also detects a missing or replaced `psk_master.key`.
+
+### Security
+- The container and `make run` disable Uvicorn access logs to keep peer names
+  and external IDs out of logs. If you launch Uvicorn directly, pass
+  `--no-access-log` and omit query strings from reverse proxy logs.
+- Unexpected HTTP errors now log only the exception type, keeping sensitive
+  messages and tracebacks out of server logs.
+
 ### Client compatibility
 - Update clients that validate peer states or assume `applied: true`
   always means the peer is installed in WireGuard.
