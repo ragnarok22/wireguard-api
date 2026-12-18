@@ -149,6 +149,35 @@ def _identity(settings: Settings, commands: NetworkCommands) -> tuple[str, str]:
         raise ControlPlaneError("Invalid or inaccessible bootstrap identity") from None
 
 
+def inspect_interface(
+    settings: Settings,
+    commands: NetworkCommands,
+    public: str,
+    *,
+    allow_unconfigured: bool = False,
+) -> dict[str, Any]:
+    """Check the entire address list and live identity before trusting the link."""
+    interface = settings.interface
+    rows = commands.json(["ip", "-j", "address", "show", "dev", interface])
+    if len(rows) != 1 or not isinstance(rows[0].get("addr_info"), list):
+        raise ControlPlaneError("Invalid bootstrap interface addresses")
+    actual = rows[0]["addr_info"]
+    expected = settings.server_address
+    if actual or not allow_unconfigured:
+        if (
+            len(actual) != 1
+            or not isinstance(actual[0], dict)
+            or actual[0].get("family") != "inet"
+            or actual[0].get("local") != str(expected.ip)
+            or actual[0].get("prefixlen") != expected.network.prefixlen
+        ):
+            raise ControlPlaneError("Bootstrap interface address mismatch")
+    current = commands.run(["wg", "show", interface, "public-key"]).strip()
+    if current != public and not (allow_unconfigured and current == "(none)"):
+        raise ControlPlaneError("Bootstrap interface key mismatch")
+    return rows[0]
+
+
 def bootstrap(settings: Settings) -> str:
     """Configure the network and return the validated server public key.
 
@@ -172,29 +201,13 @@ def bootstrap(settings: Settings) -> str:
     else:
         commands.run(["ip", "link", "add", "dev", interface, "type", "wireguard"])
 
-    # Inspect every address, including IPv6: the interface is IPv4-exclusive.
-    addresses = commands.json(["ip", "-j", "address", "show", "dev", interface])
-    expected = settings.server_address
-    if len(addresses) != 1 or not isinstance(addresses[0].get("addr_info"), list):
-        raise ControlPlaneError("Invalid bootstrap interface addresses")
-    actual = addresses[0]["addr_info"]
-    if actual:
-        if (
-            len(actual) != 1
-            or not isinstance(actual[0], dict)
-            or actual[0].get("family") != "inet"
-            or actual[0].get("local") != str(expected.ip)
-            or actual[0].get("prefixlen") != expected.network.prefixlen
-        ):
-            raise ControlPlaneError("Bootstrap interface address mismatch")
-    current = commands.run(["wg", "show", interface, "public-key"]).strip()
-    if current not in ("(none)", public):
-        raise ControlPlaneError("Bootstrap interface key mismatch")
-
+    link = inspect_interface(settings, commands, public, allow_unconfigured=True)
     egress = egress_device(settings, commands, links)
 
-    if not actual:
-        commands.run(["ip", "address", "add", str(expected), "dev", interface])
+    if not link["addr_info"]:
+        commands.run(
+            ["ip", "address", "add", str(settings.server_address), "dev", interface]
+        )
     commands.run(
         [
             "wg",

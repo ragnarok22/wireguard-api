@@ -19,6 +19,8 @@ def test_live_doctor_never_repairs_or_prints_secrets(node_dir, monkeypatch):
     )
     monkeypatch.setattr(Settings, "load", lambda: settings)
     public = json.loads((node_dir / "bootstrap.json").read_text())["server_public_key"]
+    live_key = public
+    addresses = [{"family": "inet", "local": "10.13.13.1", "prefixlen": 24}]
     valid = True
     egress = "eth0"
     calls = []
@@ -31,9 +33,7 @@ def test_live_doctor_never_repairs_or_prints_secrets(node_dir, monkeypatch):
                     {
                         "flags": ["UP"],
                         "mtu": 1420,
-                        "addr_info": [
-                            {"family": "inet", "local": "10.13.13.1", "prefixlen": 24}
-                        ],
+                        "addr_info": addresses,
                     }
                 ]
             )
@@ -42,7 +42,7 @@ def test_live_doctor_never_repairs_or_prints_secrets(node_dir, monkeypatch):
         elif args[:3] == ["ip", "-j", "route"]:
             output = json.dumps([{"dev": egress}])
         elif args[0] == "wg":
-            output = public if args[-1] == "public-key" else "51820"
+            output = live_key if args[-1] == "public-key" else "51820"
         elif args[0] == "sysctl":
             output = "1" if valid else "0"
         else:
@@ -54,6 +54,13 @@ def test_live_doctor_never_repairs_or_prints_secrets(node_dir, monkeypatch):
 
     monkeypatch.setattr(subprocess, "run", command)
     assert set(diagnose().values()) == {"ok"}
+    # Only bootstrap can accept and complete a partially configured interface.
+    live_key = "(none)"
+    assert diagnose()["wireguard.interface"] == "error"
+    live_key = public
+    address = addresses.pop()
+    assert diagnose()["wireguard.interface"] == "error"
+    addresses.append(address)
     valid = False
     for name in ("psk_master.key", "server_private.key", "bootstrap.json"):
         (node_dir / name).chmod(0o644)

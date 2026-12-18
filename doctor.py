@@ -9,7 +9,12 @@ from typing import Literal
 from pydantic import ValidationError
 
 from backup import REQUIRED, server_identity, store_at
-from bootstrap import NetworkCommands, egress_device, forwarding_rules
+from bootstrap import (
+    NetworkCommands,
+    egress_device,
+    forwarding_rules,
+    inspect_interface,
+)
 from errors import ControlPlaneError
 from psk import load_cipher
 from settings import Settings
@@ -27,22 +32,13 @@ def _permissions(settings: Settings) -> bool:
     )
 
 
-def _interface(settings: Settings, commands: NetworkCommands) -> bool:
-    interface = settings.interface
-    rows = commands.json(["ip", "-j", "address", "show", "dev", interface])
-    (row,) = rows
-    (address,) = row["addr_info"]
-    expected = settings.server_address
+def _interface(settings: Settings, commands: NetworkCommands, public: str) -> bool:
+    row = inspect_interface(settings, commands, public)
     return bool(
         "UP" in row["flags"]
         and row["mtu"] == settings.mtu
-        and address["family"] == "inet"
-        and address["local"] == str(expected.ip)
-        and address["prefixlen"] == expected.network.prefixlen
-        and commands.run(["wg", "show", interface, "listen-port"]).strip()
+        and commands.run(["wg", "show", settings.interface, "listen-port"]).strip()
         == str(settings.listen_port)
-        and commands.run(["wg", "show", interface, "public-key"]).strip()
-        == server_identity(settings.data_dir, settings)
     )
 
 
@@ -58,13 +54,15 @@ def diagnose(environment: dict[str, str] | None = None) -> Results:
         return {f"configuration.{error['loc'][0]}": "error" for error in exc.errors()}
     results: Results = {"configuration": "ok"}
 
-    def check(
-        name: str, probe: Callable[[], object], *, optional: bool = False
-    ) -> None:
+    def check[T](
+        name: str, probe: Callable[[], T], *, optional: bool = False
+    ) -> T | None:
         try:
-            if probe() is False:
+            value = probe()
+            if value is False:
                 raise ValueError
             results[name] = "ok"
+            return value
         except (
             ControlPlaneError,
             OSError,
@@ -74,11 +72,12 @@ def diagnose(environment: dict[str, str] | None = None) -> Results:
             TypeError,
         ):
             results[name] = "warning" if optional else "error"
+            return None
 
     root = settings.data_dir
     check("storage.permissions", lambda: _permissions(settings))
     check("storage.sqlite", store_at(root, settings).inspect)
-    check("server.identity", lambda: server_identity(root, settings))
+    public = check("server.identity", lambda: server_identity(root, settings))
     if (root / "psk_master.key").exists():
         check(
             "storage.psk_master",
@@ -89,7 +88,10 @@ def diagnose(environment: dict[str, str] | None = None) -> Results:
         return results
 
     commands = NetworkCommands(settings.command_timeout)
-    check("wireguard.interface", lambda: _interface(settings, commands))
+    check(
+        "wireguard.interface",
+        lambda: public is not None and _interface(settings, commands, public),
+    )
     check(
         "ipv4.forwarding",
         lambda: commands.run(["sysctl", "-n", "net.ipv4.ip_forward"]).strip() == "1",
