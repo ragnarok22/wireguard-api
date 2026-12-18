@@ -16,6 +16,7 @@ from conftest import public_key as key
 
 import service as service_module
 import storage
+import storage_psk
 from errors import (
     ConflictError,
     InputError,
@@ -316,7 +317,9 @@ def test_reconcile_verifies_pending_creates_in_one_batch(node: PeerService) -> N
     before = kernel.observations
     with (
         trace_storage() as (connections, statements),
-        patch.object(storage, "load_cipher", wraps=storage.load_cipher) as loads,
+        patch.object(
+            storage_psk, "load_cipher", wraps=storage_psk.load_cipher
+        ) as loads,
     ):
         node.reconcile()
     assert connections.call_count <= 4

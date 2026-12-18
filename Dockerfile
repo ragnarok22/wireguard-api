@@ -38,7 +38,7 @@ RUN --mount=from=uv,source=/uv,target=/usr/local/bin/uv \
 
 COPY api.py routes.py health.py metrics.py wireguard.py storage.py settings.py \
     models.py service.py errors.py keys.py configuration.py version.py bootstrap.py \
-    storage_lock.py storage_schema.py storage_usage.py legacy.py \
+    storage_lock.py storage_schema.py storage_usage.py storage_psk.py legacy.py \
     stats.py cgroups.py system_info.py \
     telemetry.py psk.py counters.py peer_metadata.py \
     network_metrics.py networking.py commands.py admin.py backup.py backup_crypto.py \

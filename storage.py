@@ -13,11 +13,12 @@ import time
 from collections.abc import Generator, Iterable
 from contextlib import AbstractContextManager, closing, contextmanager
 from dataclasses import astuple, dataclass, field, replace
-from itertools import batched, starmap
+from itertools import starmap
 from pathlib import Path
 from typing import Literal, NamedTuple
 from uuid import UUID, uuid4
 
+import storage_psk as psks
 import storage_schema as schema
 from errors import (
     AccessChangePendingError,
@@ -29,7 +30,6 @@ from errors import (
     PeerDeletingError,
     PeerNotActiveError,
     PskChangePendingError,
-    PskPreparationMismatchError,
     PublicKeyAlreadyExistsError,
     StorageError,
 )
@@ -37,7 +37,6 @@ from keys import publish_private, validate_nonzero_key
 from legacy import read_legacy
 from networking import client_address, is_interface_name
 from peer_metadata import PeerMetadata
-from psk import load_cipher, psk_digest, seal, unseal
 from storage_lock import StorageLock
 from storage_usage import PeerUsage, clear_baselines, read_usage, write_usage
 
@@ -116,9 +115,6 @@ _PEER_COLUMNS = f"""SELECT p.id, p.public_key, p.address,
 _PEER_FROM = " FROM peers p LEFT JOIN peer_psks k ON p.id = k.peer_id"
 _INVENTORY_QUERY = _PEER_COLUMNS + _PEER_FROM
 _PEER_QUERY = _PEER_COLUMNS + ", p.name, p.description, p.external_id" + _PEER_FROM
-
-_KEY_QUERY = """SELECT p.id, p.public_key, k.sealed, k.digest
-    FROM peer_psks k JOIN peers p ON p.id = k.peer_id"""
 
 _FAIL_OPERATION = """UPDATE operations SET error = ?
     WHERE id = ? AND status = 'pending'"""
@@ -243,10 +239,7 @@ class Store:
 
     def _check_inventory(self, connection: sqlite3.Connection, *, repair: bool) -> None:
         schema.check_inventory(connection, self._server)
-        if connection.execute("SELECT 1 FROM peer_psks LIMIT 1").fetchone():
-            cipher = load_cipher(self._master_path, repair=repair)
-            for row in connection.execute(_KEY_QUERY):
-                unseal(cipher, *row)
+        psks.authenticate(connection, self._master_path, repair=repair, full=True)
 
     @contextmanager
     def read_only(self) -> Generator[sqlite3.Connection]:
@@ -529,7 +522,7 @@ class Store:
                 connection, public_key, address, request_key, fingerprint, metadata
             )
             if psk is not None:
-                digest = self._insert_psk(connection, peer, psk, None)
+                digest = psks.insert(connection, self._master_path, peer, psk)
                 peer = replace(peer, psk_status="enabled", psk_digest=digest)
             return peer, operation
 
@@ -552,59 +545,13 @@ class Store:
             )
             return updated
 
-    def _insert_psk(
-        self,
-        connection: sqlite3.Connection,
-        peer: PeerRecord,
-        psk: str,
-        preparation_id: UUID | None,
-    ) -> bytes:
-        existing = connection.execute(_KEY_QUERY + " LIMIT 1").fetchone()
-        cipher = load_cipher(self._master_path, create=existing is None)
-        if existing is not None:
-            # Never mix keys if the master file was replaced while running.
-            unseal(cipher, *existing)
-        digest = psk_digest(psk)
-        connection.execute(
-            "INSERT INTO peer_psks VALUES (?, ?, ?, ?, ?)",
-            (
-                peer.id,
-                str(preparation_id) if preparation_id else None,
-                "prepared" if preparation_id else "enabled",
-                digest,
-                seal(cipher, peer.id, peer.public_key, psk),
-            ),
-        )
-        return digest
-
     def peer_psks(self, peers: Iterable[PeerRecord]) -> dict[str, str]:
         """Return only authenticated keys for peers about to be installed."""
         required = {peer.id: peer for peer in peers if peer.psk_digest is not None}
         if not required:
             return {}
-        cipher = load_cipher(self._master_path)
-        verified: dict[str, str] = {}
         with self._connection() as connection:
-            # Stay below the SQLite parameter limit even for a full /16 pool.
-            for ids in batched(required, 900, strict=False):
-                placeholders = ",".join("?" for _ in ids)
-                rows = connection.execute(
-                    _KEY_QUERY + f" WHERE k.peer_id IN ({placeholders})"
-                    " AND k.status IN ('enabling', 'enabled')",
-                    ids,
-                )
-                for peer_id, public_key, sealed, digest in rows:
-                    peer = required[peer_id]
-                    if public_key != peer.public_key or digest != peer.psk_digest:
-                        continue
-                    try:
-                        verified[peer.id] = unseal(
-                            cipher, peer_id, public_key, sealed, digest
-                        )
-                    except StorageError:
-                        # Isolate damage. peer_psk refuses to install this peer.
-                        continue
-        return verified
+            return psks.read_verified(connection, self._master_path, required)
 
     def peer_psk(
         self, peer: PeerRecord, verified: dict[str, str] | None = None
@@ -620,31 +567,13 @@ class Store:
     def prepare_psk(self, peer: PeerRecord, psk: str) -> UUID:
         preparation_id = uuid4()
         with self._connection(write=True) as connection:
-            self._insert_psk(connection, peer, psk, preparation_id)
+            psks.insert(connection, self._master_path, peer, psk, preparation_id)
         return preparation_id
 
     def request_psk(self, peer_id: str, preparation_id: UUID | None) -> PeerRecord:
-        """Persist the desired change first. An old activation cannot undo removal."""
         with self._connection(write=True) as connection:
             self._require_peer(connection, peer_id).require_active()
-            if preparation_id is not None:
-                result = connection.execute(
-                    "UPDATE peer_psks SET status = CASE WHEN status = 'prepared' "
-                    "THEN 'enabling' ELSE status END WHERE peer_id = ? "
-                    "AND preparation_id = ? AND status != 'disabling'",
-                    (peer_id, str(preparation_id)),
-                )
-                if not result.rowcount:
-                    raise PskPreparationMismatchError()
-            else:
-                connection.execute(
-                    "DELETE FROM peer_psks WHERE peer_id = ? AND status = 'prepared'",
-                    (peer_id,),
-                )
-                connection.execute(
-                    "UPDATE peer_psks SET status = 'disabling' WHERE peer_id = ?",
-                    (peer_id,),
-                )
+            psks.request(connection, peer_id, preparation_id)
             # Read the desired state before commit so a failed read rolls back intent.
             return self._require_peer(connection, peer_id)
 
@@ -658,30 +587,9 @@ class Store:
         """Commit verified changes together; a stale transition stays pending."""
         if not peers:
             return
-        failed = False
         with self._connection(write=True) as connection:
-            for peer in peers:
-                try:
-                    if peer.psk_status == "enabling":
-                        result = connection.execute(
-                            "UPDATE peer_psks SET status = 'enabled' WHERE peer_id = ? "
-                            "AND status = 'enabling' AND digest = ?",
-                            (peer.id, peer.psk_digest),
-                        )
-                    else:
-                        result = connection.execute(
-                            "DELETE FROM peer_psks WHERE peer_id = ? "
-                            "AND status = 'disabling'",
-                            (peer.id,),
-                        )
-                    if not result.rowcount:
-                        failed = True
-                except sqlite3.IntegrityError:
-                    # ABORT affects one statement; ROLLBACK ends the transaction.
-                    if not connection.in_transaction:
-                        raise
-                    failed = True
-        if failed:
+            success = psks.confirm(connection, peers)
+        if not success:
             raise StorageError("PSK change could not be confirmed")
 
     def request_access(self, peer_id: str, *, suspend: bool) -> PeerRecord:
@@ -815,10 +723,7 @@ class Store:
             schema.quick_check(db)
             if self._pending_count(db):
                 return None
-            # Authenticate the master without decrypting the entire inventory.
-            existing = db.execute(_KEY_QUERY + " LIMIT 1").fetchone()
-            if existing is not None:
-                unseal(load_cipher(self._master_path, repair=False), *existing)
+            psks.authenticate(db, self._master_path, repair=False)
             return tuple(starmap(PeerRecord, db.execute(_INVENTORY_QUERY)))
 
     @staticmethod
