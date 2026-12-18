@@ -184,13 +184,13 @@ def test_lifecycle_durable_replay_history_and_pagination(tmp_path):
     reopened.fail_operation(delete.id, "remove failed")
     assert reopened.get_peer(peer.id).state == "deleting"
     assert reopened.peer_count() == 2
-    assert reopened.reserved_addresses() == {peer.address, other.address}
+    assert {p.address for p in reopened.list_peers()} == {peer.address, other.address}
     assert reopened.is_address_reserved(peer.address)
     with pytest.raises(ConflictError):
         reopened.create_peer(key(3), "10.0.0.2")
     reopened.complete_operation(delete.id)
     assert reopened.peer_count() == 1
-    assert reopened.reserved_addresses() == {other.address}
+    assert [p.address for p in reopened.list_peers()] == [other.address]
     assert not reopened.is_address_reserved(peer.address)
     reopened.complete_operation(delete.id)
     reopened.complete_operation(create.id)

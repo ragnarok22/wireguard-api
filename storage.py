@@ -325,10 +325,6 @@ class Store:
         with self._connection() as connection:
             return int(connection.execute("SELECT count(*) FROM peers").fetchone()[0])
 
-    def reserved_addresses(self) -> set[str]:
-        with self._connection() as connection:
-            return {row[0] for row in connection.execute("SELECT address FROM peers")}
-
     def is_address_reserved(self, address: str) -> bool:
         with self._connection() as connection:
             row = connection.execute(

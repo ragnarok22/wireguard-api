@@ -5,7 +5,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from dataclasses import replace
-from ipaddress import IPv4Address, IPv4Interface
+from ipaddress import IPv4Interface
 from pathlib import Path
 from unittest.mock import patch
 
@@ -444,8 +444,7 @@ def test_reconcile_retries_failed_batch_observation_without_rewriting(
         node.reconcile()
     assert node.operation(addition.id).status == "pending"
     assert node.operation(deletion.id).status == "pending"
-    with pytest.raises(ConflictError):
-        node._address(IPv4Address(revoked.address))
+    assert node.store.is_address_reserved(revoked.address)
 
     kernel.after_add = None
     kernel.fail_observe = False
@@ -508,9 +507,7 @@ def test_pending_delete_does_not_release_address(node: PeerService) -> None:
     kernel = backend(node)
     kernel.fail_remove = True
     assert node.delete(first.peer.id).status == "pending"
-    with pytest.raises(ConflictError, match="reserved"):
-        node._address(IPv4Address(first.peer.address))
-    assert node._address(None) != first.peer.address
+    assert node.store.is_address_reserved(first.peer.address)
     with pytest.raises(WireGuardError):
         create(node, "requested", address=first.peer.address)
     with pytest.raises(WireGuardError):
@@ -597,6 +594,23 @@ def test_pool_exhaustion_is_409(tmp_path: Path) -> None:
     assert server.endpoint == "node.example.org:51820"
     assert server.address == "10.0.0.1/30" and server.pool == "10.0.0.0/30"
     assert server.public_key == backend(node).server_key and server.interface == "wg0"
+
+
+def test_automatic_address_skips_holds_and_reuses_only_verified_deletions(tmp_path):
+    settings = node_settings(tmp_path).model_copy(
+        update={"server_address": IPv4Interface("10.0.0.2/29")}
+    )
+    node = start_node(settings, FakeWireGuard())
+    held = create(node, "held").peer
+    node.change_access(held.id, suspend=True)
+    peer = create(node, "active").peer
+    assert (held.address, peer.address) == ("10.0.0.1", "10.0.0.3")
+    backend(node).fail_remove = True
+    assert node.delete(peer.id).status == "pending"
+    with pytest.raises(WireGuardError):
+        create(node, "next")
+    backend(node).fail_remove = False
+    assert create(node, "next").peer.address == peer.address
 
 
 def test_snapshot_ttl_force_failure_and_cache_invalidation(

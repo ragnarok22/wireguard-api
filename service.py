@@ -6,6 +6,7 @@ import time
 from collections.abc import Sequence
 from dataclasses import replace
 from ipaddress import IPv4Address
+from socket import inet_ntoa
 from uuid import UUID
 
 from configuration import client_config
@@ -207,6 +208,11 @@ class PeerService:
         return failures
 
     def reconcile(self) -> Snapshot:
+        snapshot, _ = self._reconcile_inventory()
+        return snapshot
+
+    def _reconcile_inventory(self) -> tuple[Snapshot, Sequence[PeerRecord]]:
+        """On success, the non-deleting records still own all their addresses."""
         with self.store.lock():
             # Observe before applying anything: an unknown inventory is never empty.
             snapshot = self.snapshot(force=True)
@@ -263,7 +269,7 @@ class PeerService:
                 or any(not snapshot.matches(record) for record in desired.values())
             ):
                 raise WireGuardError("WireGuard state has not converged")
-            return snapshot
+            return snapshot, records
 
     def is_ready(self) -> bool:
         with self.store.lock():
@@ -281,7 +287,9 @@ class PeerService:
             pending, suspended = self.store.monitoring_state()
             return snapshot, pending, suspended
 
-    def _address(self, requested: IPv4Address | None) -> str:
+    def _address(
+        self, requested: IPv4Address | None, records: Sequence[PeerRecord]
+    ) -> str:
         server = self.settings.server_address
         if requested is not None:
             try:
@@ -293,11 +301,27 @@ class PeerService:
             if self.store.is_address_reserved(address):
                 raise AddressAlreadyReservedError()
             return address
-        reserved = self.store.reserved_addresses()
-        for address in server.network.hosts():
-            if address != server.ip and str(address) not in reserved:
-                return str(address)
+        # Include suspended reservations even though they are absent from wg.
+        reserved = {peer.address for peer in records}
+        reserved.add(str(server.ip))
+        network = server.network
+        # Compare dotted strings directly without constructing an IPv4Address
+        # for every occupied host in a dense /16.
+        for host in range(
+            int(network.network_address) + 1, int(network.broadcast_address)
+        ):
+            address = inet_ntoa(host.to_bytes(4))
+            if address not in reserved:
+                return address
         raise AddressPoolExhaustedError()
+
+    def _allocate(self, request: PeerCreate) -> tuple[str, str]:
+        # The caller holds the lock through reservation. Failed reconciliation
+        # cannot free an address, and we can release the inventory before writing.
+        snapshot, records = self._reconcile_inventory()
+        if request.public_key == snapshot.public_key:
+            raise InputError("A peer cannot use the server public key")
+        return snapshot.public_key, self._address(request.address, records)
 
     def create(self, request: PeerCreate, request_key: str) -> CreateResult:
         # Preserve the original JSON fingerprint for peers created without a PSK.
@@ -331,11 +355,7 @@ class PeerService:
                 )
             if request.external_id is not None:
                 self.store.check_external_id(request.external_id)
-            # Reconcile exclusivity before allocation; failures cannot free addresses.
-            server_key = self.reconcile().public_key
-            if request.public_key == server_key:
-                raise InputError("A peer cannot use the server public key")
-            address = self._address(request.address)
+            server_key, address = self._allocate(request)
             private_key = None
             public_key = request.public_key
             if public_key is None:
