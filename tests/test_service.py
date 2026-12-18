@@ -184,6 +184,13 @@ def test_creation_observes_once_before_and_once_after_install(
     result = create(node)
     assert result.peer.applied
     assert kernel.observations - before == 2
+    assert node.get(result.peer.id) == result.peer
+    assert kernel.observations - before == 2 + int(ttl == 0)
+
+    assert node.delete(result.peer.id).status == "complete"
+    before = kernel.observations
+    assert not node.list(PeerListQuery()).items
+    assert kernel.observations - before == int(ttl == 0)
 
 
 def test_template_reads_interface_once_with_cache_disabled(node: PeerService) -> None:

@@ -157,6 +157,7 @@ class PeerService:
         return self._view(record, snapshot)
 
     def _fail(self, operation: OperationRecord, code: str) -> OperationRecord:
+        self._snapshot = None
         try:
             self.store.fail_operation(operation.id, code)
         except ControlPlaneError:
@@ -181,11 +182,10 @@ class PeerService:
             if not self._verified(operation, peer, snapshot):
                 return self._fail(operation, WireGuardError.code), snapshot
             self.store.complete_operation(operation.id)
+            # The post-write dump is safe to reuse until the usual snapshot TTL.
             return replace(operation, status="complete", error=None), snapshot
         except ControlPlaneError as exc:
             return self._fail(operation, exc.code), snapshot
-        finally:
-            self._snapshot = None
 
     def _apply_changes(
         self, changes: Sequence[str], desired: dict[str, PeerRecord]
