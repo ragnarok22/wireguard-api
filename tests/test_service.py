@@ -1,6 +1,7 @@
 """Exercise durable service invariants with SQLite and a typed kernel simulator."""
 
 import sqlite3
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from dataclasses import replace
@@ -702,6 +703,36 @@ def test_concurrent_creates_across_services_share_exclusive_allocation(
     assert len({result.peer.public_key for result in results}) == 12
     assert all(result.operation.status == "complete" for result in results)
     assert len(node.store.list_peers()) == len(backend(node).peers) == 12
+    assert node.is_ready()
+
+
+def test_slow_mutation_cannot_block_readiness_past_lock_timeout(tmp_path):
+    settings = node_settings(tmp_path)
+    store = storage.Store(
+        tmp_path / "peers.sqlite3",
+        settings.interface,
+        str(settings.server_address),
+        lock_timeout=0.025,
+    )
+    kernel = FakeWireGuard()
+    node = PeerService(settings, store, kernel)
+    node.initialize()
+    started, release = threading.Event(), threading.Event()
+
+    def slow_install(*args):
+        started.set()
+        assert release.wait(2)
+
+    kernel.before_add = slow_install
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        writer = pool.submit(create, node)
+        try:
+            assert started.wait(2)
+            with pytest.raises(StorageError, match="timed out"):
+                pool.submit(node.is_ready).result(timeout=1)
+        finally:
+            release.set()
+        assert writer.result(timeout=2).peer.applied
     assert node.is_ready()
 
 

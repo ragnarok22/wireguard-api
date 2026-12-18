@@ -2,7 +2,6 @@
 
 import hashlib
 import logging
-import threading
 import time
 from collections.abc import Sequence
 from dataclasses import replace
@@ -52,12 +51,11 @@ class PeerService:
         self.backend = backend
         self.expected_server_key: str | None = None
         self.started_at = time.monotonic()
-        self._mutex = threading.RLock()
         self._snapshot: Snapshot | None = None
         self._observed_at = 0.0
 
     def snapshot(self, *, force: bool = False) -> Snapshot:
-        with self._mutex:
+        with self.store.lock():
             if (
                 not force
                 and self._snapshot is not None
@@ -85,7 +83,7 @@ class PeerService:
 
     def stats_sample(self) -> VpnSample:
         """Serialize accounting with inventory changes; publish only after commit."""
-        with self._mutex, self.store.lock():
+        with self.store.lock():
             snapshot = self.snapshot(force=True)
             sampled_at, monotonic_at = time.time(), time.monotonic()
             records, pending, usage = self.store.accounting_state()
@@ -209,7 +207,7 @@ class PeerService:
         return failures
 
     def reconcile(self) -> Snapshot:
-        with self._mutex, self.store.lock():
+        with self.store.lock():
             # Observe before applying anything: an unknown inventory is never empty.
             snapshot = self.snapshot(force=True)
             records, pending = self.store.reconciliation_state()
@@ -268,7 +266,7 @@ class PeerService:
             return snapshot
 
     def is_ready(self) -> bool:
-        with self._mutex, self.store.lock():
+        with self.store.lock():
             records = self.store.health_check()
             snapshot = self.snapshot(force=True)
             return (
@@ -278,7 +276,7 @@ class PeerService:
             )
 
     def metrics_snapshot(self) -> tuple[Snapshot, int, frozenset[str]]:
-        with self._mutex, self.store.lock():
+        with self.store.lock():
             snapshot = self.snapshot()
             pending, suspended = self.store.monitoring_state()
             return snapshot, pending, suspended
@@ -316,7 +314,7 @@ class PeerService:
             request.model_dump_json(exclude=absent).encode()
         ).hexdigest()
         fingerprint = with_psk if use_psk else without_psk
-        with self._mutex, self.store.lock():
+        with self.store.lock():
             previous = self.store.find_request(request_key)
             if previous is not None:
                 if previous.fingerprint != fingerprint and (
@@ -366,7 +364,7 @@ class PeerService:
             )
 
     def patch(self, peer_id: str, request: PeerPatch) -> PeerView:
-        with self._mutex, self.store.lock():
+        with self.store.lock():
             peer = self.store.update_metadata(peer_id, request)
             return self._stored_view(peer)
 
@@ -377,7 +375,7 @@ class PeerService:
         return peer
 
     def prepare_psk(self, peer_id: str) -> PskPreparation:
-        with self._mutex, self.store.lock():
+        with self.store.lock():
             peer = self._active_peer(peer_id)
             if peer.psk_status == "prepared":
                 raise PskAlreadyPreparedError()
@@ -395,14 +393,14 @@ class PeerService:
             )
 
     def change_psk(self, peer_id: str, preparation_id: UUID | None) -> PeerView:
-        with self._mutex, self.store.lock():
+        with self.store.lock():
             self._active_peer(peer_id)
             return self._apply_peer_change(
                 self.store.request_psk(peer_id, preparation_id)
             )
 
     def change_access(self, peer_id: str, *, suspend: bool) -> PeerView:
-        with self._mutex, self.store.lock():
+        with self.store.lock():
             peer = self.store.request_access(peer_id, suspend=suspend)
             return self._apply_peer_change(peer)
 
@@ -429,20 +427,20 @@ class PeerService:
             return self._view(peer, None)
 
     def delete(self, peer_id: str) -> OperationRecord:
-        with self._mutex, self.store.lock():
+        with self.store.lock():
             # Intent is stored even if the interface is currently unavailable.
             operation, _ = self._apply(self.store.request_delete(peer_id))
             return operation
 
     def get(self, peer_id: str) -> PeerView:
-        with self._mutex, self.store.lock():
+        with self.store.lock():
             peer = self._record(peer_id)
             snapshot = self.snapshot()
         return self._view(peer, snapshot)
 
     def list(self, query: PeerListQuery) -> PeerPage:
         limit = query.limit
-        with self._mutex, self.store.lock():
+        with self.store.lock():
             records = self.store.list_peers(
                 limit=limit + 1,
                 after=str(query.after) if query.after is not None else None,
@@ -465,7 +463,7 @@ class PeerService:
         return operation
 
     def template(self, peer_id: str) -> str:
-        with self._mutex, self.store.lock():
+        with self.store.lock():
             peer = self._record(peer_id)
             server_key = self.snapshot().public_key
         return client_config(
@@ -477,7 +475,7 @@ class PeerService:
         )
 
     def server(self) -> ServerView:
-        with self._mutex, self.store.lock():
+        with self.store.lock():
             reserved = self.store.peer_count()
             server_key = self.snapshot().public_key
         capacity = self.settings.pool_capacity
