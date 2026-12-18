@@ -17,6 +17,7 @@ import backup
 import backup_crypto
 from backup import DATABASE, MANIFEST, store_at
 from errors import StorageError
+from peer_metadata import PeerMetadata
 from settings import NodeBinding
 from storage_lock import StorageLock
 
@@ -37,7 +38,12 @@ def test_live_snapshot_keeps_committed_wal_and_master_key(node_dir, tmp_path):
     with closing(sqlite3.connect(store.path)) as db:
         db.execute("PRAGMA journal_mode=WAL")
         record, operation = store.create_peer(
-            public_key(2), "10.13.13.2", "request", "fingerprint", public_key(3)
+            public_key(2),
+            "10.13.13.2",
+            "request",
+            "fingerprint",
+            public_key(3),
+            metadata=PeerMetadata(name="Laptop", external_id="asset-42"),
         )
         db.execute("BEGIN IMMEDIATE")
         db.execute("DELETE FROM peers")
@@ -240,7 +246,7 @@ def test_authenticated_but_invalid_archive(node_dir, tmp_path, monkeypatch, issu
                 manifest.update(
                     {
                         "format": {"format_version": 5},
-                        "schema": {"schema_version": 4},
+                        "schema": {"schema_version": manifest["schema_version"] + 1},
                         "version": {"app_version": "999.0.0"},
                         "identity": {"server_public_key": public_key(8)},
                         "digest": {"sha256": {}},

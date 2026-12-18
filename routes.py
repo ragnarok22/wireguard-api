@@ -17,6 +17,7 @@ from models import (
     ErrorResponse,
     PeerCreate,
     PeerPage,
+    PeerPatch,
     PeerUsageStats,
     PeerView,
     PskActivation,
@@ -100,6 +101,7 @@ def build_router(service: PeerService, telemetry: Telemetry) -> APIRouter:
                 errors.AddressPoolExhaustedError,
                 errors.AddressAlreadyReservedError,
                 errors.PublicKeyAlreadyExistsError,
+                errors.ExternalIdAlreadyReservedError,
                 errors.IdempotencyKeyMismatchError,
                 errors.IdempotencyPeerRevokedError,
             ),
@@ -132,6 +134,20 @@ def build_router(service: PeerService, telemetry: Telemetry) -> APIRouter:
     @router.get("/peers/{peer_id}", response_model=PeerView, tags=["peers"])
     def get_peer(peer_id: UUID) -> PeerView:
         return service.get(str(peer_id))
+
+    @router.patch(
+        "/peers/{peer_id}",
+        response_model=PeerView,
+        responses={
+            409: _conflict_response(
+                errors.ExternalIdAlreadyReservedError, errors.PeerDeletingError
+            ),
+        },
+        tags=["peers"],
+    )
+    def patch_peer(peer_id: UUID, body: PeerPatch) -> PeerView:
+        """Edit a pending or active peer's metadata without changing the tunnel."""
+        return service.patch(str(peer_id), body)
 
     @router.get(
         "/peers/{peer_id}/stats", response_model=PeerUsageStats, tags=["statistics"]

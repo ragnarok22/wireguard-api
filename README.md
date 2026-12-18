@@ -307,8 +307,8 @@ pause briefly while the tool takes a consistent SQLite snapshot and copies the
 matching identity and keys. Compression and encryption run after releasing the
 write lock. The archive includes:
 
-- SQLite state, including committed WAL changes, operation and idempotency
-  history, usage totals and `peers.sqlite3.initialized`.
+- SQLite state, including committed WAL changes, peer metadata, operation and
+  idempotency history, usage totals and `peers.sqlite3.initialized`.
 - `bootstrap.json`, `server_private.key`, and any `psk_master.key` or legacy
   `peers.json`. The legacy file stays inactive.
 - An encrypted manifest with UTC time, format, application and schema versions,
@@ -318,7 +318,7 @@ Format 1 uses Argon2id (64 MiB, three passes, four lanes, random salt) and
 AES-256-GCM with a fresh nonce. Verification authenticates the archive before
 reading tar entries, checks file digests, server identity, SQLite integrity,
 foreign keys and every stored PSK. It requires the exact producing application
-version and SQLite schema 3. To verify elsewhere without `.env` or a node,
+version and SQLite schema 4. To verify elsewhere without `.env` or a node,
 use `./wireguard-api backup verify backups/node.tar.enc --image IMAGE` with
 the matching image already available locally.
 
@@ -388,13 +388,16 @@ that deployment. Other releases/configurations need an inventory and identity
 review first; arbitrary linuxserver wg-quick configurations are not an automatic
 upgrade path.
 
-Startup transactionally upgrades SQLite formats 1 and 2 to `metadata.version = 3`,
-adding per-peer usage checkpoints. Version 2 peers retain their PSKs. Peers
-from version 1 and legacy JSON start **without** a PSK. Existing client addresses
-and configurations stay valid. Idempotent retries keep their original peer IDs.
-Take an offline checkpoint before upgrading; older images require the pre-upgrade
-data. Accounting starts with the counters visible at the first successful sample
-after upgrade.
+Startup transactionally upgrades SQLite formats 1–3 to `metadata.version = 4`.
+Existing peers, including legacy JSON imports, start with `name`, `description`
+and `external_id` set to `null`. UUIDs, addresses, client configurations and
+idempotency records are preserved. Versions 2 and 3 retain their PSKs; version 1
+and legacy JSON peers start **without** a PSK. Version 3 retains usage totals.
+For older formats, accounting starts with the first successful sample.
+
+Take an offline checkpoint before upgrading. Older images require pre-upgrade
+data. To recover an older encrypted archive, verify and restore it with the
+image that created it before starting the new image.
 
 **Provisioning integrations:** new peers default to PSKs in both key modes.
 Save the first `client_config` response, including for external keys. Set
@@ -677,6 +680,7 @@ OpenAPI documentation is available at `/docs` and `/redoc`, with the schema at
 | `GET` | `/v1/peers?limit=50&after=<UUID>` | Page through desired peers and kernel observations. |
 | `POST` | `/v1/peers` | Create a generated-key or external-key peer with `Idempotency-Key`. |
 | `GET` | `/v1/peers/{peer_id}` | Inspect a UUID peer, its state, and whether it is applied. |
+| `PATCH` | `/v1/peers/{peer_id}` | [Edit peer metadata](#peer-metadata) without changing tunnel access. |
 | `GET` | `/v1/peers/{peer_id}/stats` | [Persistent traffic totals, current rates, last handshake and activity](#persistent-per-peer-statistics) for one UUID. |
 | `GET` | `/v1/peers/{peer_id}/config-template` | Full template with placeholders for client secrets. |
 | `POST` | `/v1/peers/{peer_id}/psk/prepare` | Prepare a one-time configuration for an active peer without a PSK. |
@@ -693,7 +697,8 @@ OpenAPI documentation is available at `/docs` and `/redoc`, with the schema at
 `POST /v1/peers` requires a JSON body with `key_mode` and an `Idempotency-Key`
 header of **1–128 characters from `[A-Za-z0-9_.:-]`**. Creation rejects query
 parameters and unknown body fields. Use a distinct request key for each new
-peer and preserve it for retries.
+peer and preserve it for retries. Both key modes accept optional
+[peer metadata](#peer-metadata).
 
 `use_psk` is an optional JSON boolean in either key mode. Omit it for the node
 default (`true`), explicitly enable it with `{"key_mode":"generated","use_psk":true}`,
@@ -723,8 +728,9 @@ export OPERATION_ID="$(jq -r '.operation.id' ./client-create.json)"
 Only import `./client.conf` and activate the tunnel after the operation is
 `complete`. A new generated response has `peer`, `operation`, `private_key`,
 `client_config`, and `replayed: false`, with `Cache-Control: no-store`. The peer
-includes `id`, `public_key`, bare IPv4 `address`, `state`, `created_at`, `psk_enabled`, `applied`,
-and nullable `observation`. Operation records include UUID `id` and `peer_id`,
+includes `id`, `public_key`, bare IPv4 `address`, `state`, `created_at`,
+`psk_enabled`, `applied`, and nullable `name`, `description`, `external_id`
+and `observation`. Operation records include UUID `id` and `peer_id`,
 `kind`, `status`, public key/address, nullable safe `error`, `created_at`, and
 request key/fingerprint. Timestamps are Unix seconds.
 
@@ -735,6 +741,9 @@ observations, and operation request metadata omitted):
 {
   "peer": {
     "id": "79a94a53-c94a-46c7-ab91-bc52196c1355",
+    "name": null,
+    "description": null,
+    "external_id": null,
     "public_key": "<client-public-key>",
     "address": "10.13.13.2",
     "state": "active",
@@ -810,6 +819,67 @@ and not an `allowed_ips` list. It must be unused and inside this node's pool,
 excluding the server, network, and broadcast addresses. Omit it for automatic
 allocation. The server installs exactly that client address as `/32`.
 
+### Peer metadata
+
+Use `external_id` to associate a peer with a device in another system. Keep
+using the peer UUID in API paths. For example, this `POST /v1/peers` body
+registers a laptop with an inventory ID:
+
+```json
+{
+  "key_mode": "generated",
+  "name": "Office laptop",
+  "description": "Assigned to IT",
+  "external_id": "asset-42"
+}
+```
+
+| Field | Length after trimming | Purpose |
+| --- | --- | --- |
+| `name` | 1–128 characters | Display name. Names can repeat. |
+| `description` | 1–1,024 characters | Operator notes. |
+| `external_id` | 1–128 characters | Case-sensitive ID unique on this node. |
+
+The API trims leading and trailing whitespace, preserving case and internal
+whitespace. It rejects blank strings, NUL characters and non-string values
+other than `null`. On creation, missing and `null` fields both start unset.
+Create, list and detail responses include all three fields. Keep secrets out
+of metadata: anyone with management access can read it.
+
+To rename the laptop and clear its description, send only the fields to
+change. **Omitted fields keep their values; `null` clears a field.** This
+leaves `external_id` unchanged:
+
+```bash
+curl --fail-with-body -X PATCH "$API_URL/v1/peers/$PEER_ID" \
+  -H "X-API-Token: $API_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"Travel laptop","description":null}'
+```
+
+`PATCH` returns `200` with the updated peer. Response excerpt:
+
+```json
+{
+  "id": "79a94a53-c94a-46c7-ab91-bc52196c1355",
+  "name": "Travel laptop",
+  "description": null,
+  "external_id": "asset-42"
+}
+```
+
+The request needs no `Idempotency-Key` and accepts only the three metadata
+fields above. Empty objects and unknown fields
+return `422`. Edits are atomic and leave the UUID, address, keys, traffic
+counters and tunnel access unchanged. You can edit pending and active peers,
+even when WireGuard is unavailable (`observation: null`, `applied: false`).
+
+Pending, active and deleting peers reserve their non-null `external_id`.
+Concurrent claims have one winner; duplicates return `409`
+(`external_id_already_reserved`). Clearing or replacing an ID releases it
+immediately. Once deletion begins, edits return `409` (`peer_deleting`) and
+the ID stays reserved until revocation is verified.
+
 ### Retry semantics and lost responses
 
 Retry creation with the **same key and same body**. A replay returns `200` if
@@ -818,6 +888,11 @@ complete or `202` if still pending, with the original peer/operation and
 with a different request returns `409` (`idempotency_key_mismatch`). Replaying
 after the original peer has been revoked or entered deletion returns `409`
 (`idempotency_peer_revoked`).
+
+After an edit, retry with the **original** creation metadata. The response
+shows the **current** metadata and leaves it unchanged, even if another peer
+now holds the original external ID. Changing the normalized metadata in the
+create request with the same key returns `409` (`idempotency_key_mismatch`).
 
 If WireGuard is unavailable, the replay still returns the peer and operation
 from SQLite with the same `200` or `202` status rules. In that case,
@@ -977,6 +1052,8 @@ these codes for specific actions:
 | `address_pool_exhausted` | Automatic allocation found no free IP. [Check capacity and release unused addresses](#client-address-pool-is-exhausted). |
 | `address_already_reserved` | The requested IP is reserved. Choose a free IP or omit `address`. |
 | `public_key_already_exists` | A peer already uses this public key. Check the existing peer before creating another. |
+| `external_id_already_reserved` | Another peer reserves this ID. Choose another ID, clear the existing assignment or wait for verified revocation. |
+| `peer_deleting` | Metadata is locked during deletion. Poll the deletion operation for completion. |
 | `idempotency_key_mismatch` | The key was used with a different request. Retry with the original body or use a new key for a new request. |
 | `idempotency_peer_revoked` | The original peer is deleting or revoked. Wait for revocation to finish and use a new key for a replacement. |
 | `peer_not_active` | PSK changes require an active peer. Check the peer's `state`. |

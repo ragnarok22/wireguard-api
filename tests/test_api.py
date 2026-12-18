@@ -50,6 +50,7 @@ def client(app: FastAPI) -> Iterator[TestClient]:
         ("GET", "/v1/peers"),
         ("POST", "/v1/peers"),
         ("GET", f"/v1/peers/{uuid4()}"),
+        ("PATCH", f"/v1/peers/{uuid4()}"),
         ("GET", f"/v1/peers/{uuid4()}/stats"),
         ("DELETE", f"/v1/peers/{uuid4()}"),
         ("GET", f"/v1/peers/{uuid4()}/config-template"),
@@ -96,6 +97,9 @@ def test_management_requires_token_without_mutation(
         {"key_mode": "generated", "use_psk": "false"},
         {"key_mode": "generated", "use_psk": 1},
         {"key_mode": "generated", "use_psk": None},
+        {"key_mode": "generated", "name": "  "},
+        {"key_mode": "generated", "description": "x" * 1025},
+        {"key_mode": "generated", "external_id": 123},
     ],
 )
 def test_invalid_payload_never_generates_or_mutates(
@@ -115,7 +119,12 @@ def test_invalid_payload_never_generates_or_mutates(
 
 
 @pytest.mark.parametrize(
-    "method,route", [("POST", "/v1/peers"), ("PUT", "/v1/peers/{peer_id}/psk")]
+    "method,route",
+    [
+        ("POST", "/v1/peers"),
+        ("PATCH", "/v1/peers/{peer_id}"),
+        ("PUT", "/v1/peers/{peer_id}/psk"),
+    ],
 )
 @pytest.mark.parametrize("headers,status", [({}, 401), ({"X-API-Token": "bad"}, 403)])
 def test_authentication_precedes_json_parsing(
@@ -590,6 +599,7 @@ def test_openapi_exact_response_models_and_error_schema(app: FastAPI) -> None:
             "202": "CreateResult",
         },
         ("/v1/peers/{peer_id}", "get"): {"200": "PeerView"},
+        ("/v1/peers/{peer_id}", "patch"): {"200": "PeerView"},
         ("/v1/peers/{peer_id}/stats", "get"): {"200": "PeerUsageStats"},
         ("/v1/peers/{peer_id}", "delete"): {"202": "OperationRecord"},
         ("/v1/peers/{peer_id}/config-template", "get"): {"200": "ConfigTemplate"},
@@ -620,6 +630,9 @@ def test_openapi_exact_response_models_and_error_schema(app: FastAPI) -> None:
     assert peer["state"]["enum"] == ["pending", "active", "deleting"]
     assert set(peer) == {
         "id",
+        "name",
+        "description",
+        "external_id",
         "public_key",
         "address",
         "state",
@@ -641,6 +654,25 @@ def test_openapi_exact_response_models_and_error_schema(app: FastAPI) -> None:
     assert not any(path.startswith("/peers") for path in paths)
 
 
+def test_openapi_peer_metadata_contract(app: FastAPI) -> None:
+    schemas = app.openapi()["components"]["schemas"]
+    for model in ("PeerCreate", "PeerPatch"):
+        schema = schemas[model]
+        assert schema["additionalProperties"] is False
+        assert schema["examples"]
+        for field, limit in (
+            ("name", 128),
+            ("description", 1024),
+            ("external_id", 128),
+        ):
+            text, null = schema["properties"][field]["anyOf"]
+            assert text["minLength"] == 1 and text["maxLength"] == limit
+            assert null == {"type": "null"}
+    patch = schemas["PeerPatch"]
+    assert patch["minProperties"] == 1
+    assert set(patch["properties"]) == {"name", "description", "external_id"}
+
+
 def test_openapi_conflict_examples_by_operation(app: FastAPI) -> None:
     paths = app.openapi()["paths"]
     psk = "/v1/peers/{peer_id}/psk"
@@ -649,8 +681,13 @@ def test_openapi_conflict_examples_by_operation(app: FastAPI) -> None:
             "address_pool_exhausted",
             "address_already_reserved",
             "public_key_already_exists",
+            "external_id_already_reserved",
             "idempotency_key_mismatch",
             "idempotency_peer_revoked",
+        },
+        ("/v1/peers/{peer_id}", "patch"): {
+            "external_id_already_reserved",
+            "peer_deleting",
         },
         (psk + "/prepare", "post"): {
             "peer_not_active",
