@@ -6,9 +6,9 @@ from typing import Annotated, Any, override
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
-from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from fastapi.security import APIKeyHeader
+from pydantic import TypeAdapter
 
 import errors
 from models import (
@@ -32,6 +32,9 @@ from storage import OperationRecord
 from telemetry import Telemetry
 
 WindowSeconds = Annotated[int, Query(ge=1, le=3600)]
+# The 204 route returns a raw Response. Use the same public model as POST and GET
+# when it needs to return a pending operation instead.
+_OPERATION = TypeAdapter(OperationRecord)
 
 
 def _pending_headers(location: str) -> dict[str, str]:
@@ -225,8 +228,9 @@ def build_router(service: PeerService, telemetry: Telemetry) -> APIRouter:
     def delete_peer(peer_id: UUID) -> Response:
         operation = service.delete(str(peer_id))
         if operation.status == "pending":
-            return JSONResponse(
-                content=operation_to_json(operation),
+            return Response(
+                content=_OPERATION.dump_json(operation),
+                media_type="application/json",
                 status_code=202,
                 headers=_pending_headers(f"/v1/operations/{operation.id}"),
             )
@@ -316,19 +320,3 @@ def build_router(service: PeerService, telemetry: Telemetry) -> APIRouter:
         return service.operation(str(operation_id))
 
     return router
-
-
-def operation_to_json(operation: OperationRecord) -> dict[str, str | float | None]:
-    # This explicit projection makes the error/secret boundary reviewable.
-    return {
-        "id": operation.id,
-        "peer_id": operation.peer_id,
-        "kind": operation.kind,
-        "status": operation.status,
-        "public_key": operation.public_key,
-        "address": operation.address,
-        "error": operation.error,
-        "created_at": operation.created_at,
-        "request_key": operation.request_key,
-        "fingerprint": operation.fingerprint,
-    }
