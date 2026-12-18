@@ -105,7 +105,7 @@ def smoke_test(image: str) -> None:
             "--env",
             "SERVER_ENDPOINT=node.smoke.test:51820",
             "--env",
-            f"CLIENT_DNS={target_ip}",
+            "CLIENT_DNS=192.0.2.53",
             "--env",
             "WG_EGRESS_INTERFACE=eth0",
             "--env",
@@ -210,7 +210,12 @@ def smoke_test(image: str) -> None:
         # search. Deleted candidates are fully reconciled before address reuse.
         for _ in range(32):
             generated = create(
-                {"key_mode": "generated", "name": "Laptop", "external_id": "asset-42"}
+                {
+                    "key_mode": "generated",
+                    "name": "Laptop",
+                    "external_id": "asset-42",
+                    "dns": target_ip,
+                }
             )
             candidate = generated["peer"]
             if "/" in candidate["public_key"]:
@@ -239,6 +244,8 @@ def smoke_test(image: str) -> None:
         assert (
             generated["client_config"] and "[Interface]" in generated["client_config"]
         )
+        assert peer["dns"] == peer["effective_dns"] == target_ip
+        assert f"DNS = {target_ip}" in generated["client_config"].splitlines()
         assert peer["psk_enabled"]
         psk = next(
             line.removeprefix("PresharedKey = ")
@@ -257,6 +264,7 @@ def smoke_test(image: str) -> None:
         template = json.loads(request(f"{path}/config-template")[1])["config"]
         assert "[Interface]" in template and "[Peer]" in template
         assert "MTU = 1280" in template.splitlines()
+        assert f"DNS = {target_ip}" in template.splitlines()
         assert psk not in template and "<YOUR_PRESHARED_KEY>" in template
 
         # A canonical deterministic slash-containing key must work via stable IDs.
@@ -272,12 +280,17 @@ def smoke_test(image: str) -> None:
         assert external["private_key"] is None and external["client_config"] is None
         external_path = f"/v1/peers/{external['peer']['id']}"
         assert json.loads(request(external_path)[1])["public_key"] == slash_key
-        assert request(f"{external_path}/config-template")[0] == 200
+        assert external["peer"]["dns"] is None
+        assert external["peer"]["effective_dns"] == "192.0.2.53"
+        status, content = request(f"{external_path}/config-template")
+        assert status == 200
+        assert "DNS = 192.0.2.53" in json.loads(content)["config"].splitlines()
         psk_path = f"{external_path}/psk"
         status, content = request(f"{psk_path}/prepare", "POST")
         assert status == 200
         prepared = json.loads(content)
         assert "PresharedKey = " in prepared["client_config"]
+        assert "DNS = 192.0.2.53" in prepared["client_config"].splitlines()
         assert "MTU = 1280" in prepared["client_config"].splitlines()
         assert psk not in prepared["client_config"]
         assert not json.loads(request(external_path)[1])["psk_enabled"]
@@ -453,6 +466,7 @@ def smoke_test(image: str) -> None:
         restored = json.loads(content)["items"]
         assert restored[0]["name"] == "Travel laptop"
         assert restored[0]["external_id"] == "asset-42"
+        assert restored[0]["dns"] == restored[0]["effective_dns"] == target_ip
         assert psk not in content and restored[0]["psk_enabled"]
         assert status == 200 and {item["public_key"] for item in restored} == {
             public_key

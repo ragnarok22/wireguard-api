@@ -9,7 +9,7 @@ from ipaddress import IPv4Address
 from socket import inet_ntoa
 from uuid import UUID
 
-from configuration import client_config
+from configuration import client_config, effective_dns
 from errors import (
     AddressAlreadyReservedError,
     AddressPoolExhaustedError,
@@ -144,6 +144,8 @@ class PeerService:
             name=record.name,
             description=record.description,
             external_id=record.external_id,
+            dns=record.dns,
+            effective_dns=effective_dns(self.settings, record.dns),
             public_key=record.public_key,
             address=record.address,
             state=record.state,
@@ -382,6 +384,7 @@ class PeerService:
                     snapshot.public_key if snapshot is not None else server_key,
                     private_key or "<YOUR_PRIVATE_KEY>",
                     psk,
+                    dns=peer.dns,
                 ),
             )
 
@@ -405,7 +408,12 @@ class PeerService:
             return PskPreparation(
                 preparation_id=self.store.prepare_psk(peer, psk),
                 client_config=client_config(
-                    self.settings, peer.address, server_key, "<YOUR_PRIVATE_KEY>", psk
+                    self.settings,
+                    peer.address,
+                    server_key,
+                    "<YOUR_PRIVATE_KEY>",
+                    psk,
+                    dns=peer.dns,
                 ),
             )
 
@@ -488,6 +496,7 @@ class PeerService:
             server_key,
             "<YOUR_PRIVATE_KEY>",
             "<YOUR_PRESHARED_KEY>" if peer.psk_digest is not None else None,
+            dns=peer.dns,
         )
 
     def server(self) -> ServerView:
