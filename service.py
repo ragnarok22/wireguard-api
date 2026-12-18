@@ -42,10 +42,10 @@ from storage import (
     Inventory,
     OperationRecord,
     PeerRecord,
-    PeerUsage,
     PreviousRequest,
     Store,
 )
+from storage_usage import PeerUsage
 from wireguard import Snapshot, WireGuard
 
 logger = logging.getLogger(__name__)

@@ -15,7 +15,8 @@ from models import (
     VpnStats,
 )
 from settings import Settings
-from storage import PeerRecord, PeerUsage
+from storage import PeerRecord
+from storage_usage import PeerUsage
 from version import VERSION
 from wireguard import PeerStats, Snapshot
 

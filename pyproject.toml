@@ -58,7 +58,7 @@ all = "error"
 [tool.coverage.run]
 branch = true
 source = [
-    "api", "routes", "health", "metrics", "wireguard", "storage", "storage_lock", "storage_schema",
+    "api", "routes", "health", "metrics", "wireguard", "storage", "storage_lock", "storage_schema", "storage_usage",
     "legacy", "settings", "models", "peer_metadata", "service", "errors", "keys", "configuration",
     "version", "bootstrap", "scripts.release_metadata",
     "stats", "cgroups", "counters", "system_info", "telemetry", "psk", "network_metrics",

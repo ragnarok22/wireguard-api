@@ -3,7 +3,7 @@
 ## Project Structure & Modules
 - `api.py`: FastAPI application factory, lifespan/background reconciliation, safe error handlers, and public `/livez`, `/readyz`, and `/metrics` routes. `routes.py`: authenticated `/v1` peer, server, and operation routes.
 - `service.py`: Peer allocation, idempotency, desired/observed views, durable mutation, and exclusive interface reconciliation.
-- `storage.py`: Transactional SQLite desired state, usage and operation history at `WG_DATA_DIR/peers.sqlite3`; `storage_schema.py`: schema upgrades and inventory validation; `storage_lock.py`: interprocess serialization; `legacy.py`: strict all-or-nothing legacy JSON validation without modifying the original.
+- `storage.py`: Transactional SQLite desired state and operation history at `WG_DATA_DIR/peers.sqlite3`; `storage_usage.py`: usage checkpoints and counter baselines; `storage_schema.py`: schema upgrades and inventory validation; `storage_lock.py`: interprocess serialization; `legacy.py`: strict all-or-nothing legacy JSON validation without modifying the original.
 - `commands.py`: shared timeout-bounded subprocess execution; callers sanitize command-specific failures. `networking.py`: shared Linux interface name and IPv4 client pool validation.
 - `psk.py`: AES-256-GCM protection of per-peer preshared keys with an independent `0600` master key. Back up `psk_master.key` with the database.
 - `wireguard.py`: Typed, timeout-bounded subprocess adapter and observations; `bootstrap.py`: sole container owner of interface, server identity, IPv4 forwarding, and NAT. `service_run`: `api:create_node` bootstraps inside the single worker's lifespan under a shared directory lock.

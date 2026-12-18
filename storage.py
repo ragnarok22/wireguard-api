@@ -39,6 +39,7 @@ from networking import client_address, is_interface_name
 from peer_metadata import PeerMetadata
 from psk import load_cipher, psk_digest, seal, unseal
 from storage_lock import StorageLock
+from storage_usage import PeerUsage, clear_baselines, read_usage, write_usage
 
 # Keep the enum inline in PeerView's existing OpenAPI schema.
 PeerState = Literal[
@@ -74,19 +75,6 @@ class PeerRecord:
     def require_active(self) -> None:
         if self.state != "active":
             raise PeerNotActiveError()
-
-
-@dataclass(frozen=True, slots=True)
-class PeerUsage:
-    """Committed totals and the kernel counters already included in them."""
-
-    peer_id: str
-    rx_bytes_total: int = 0
-    tx_bytes_total: int = 0
-    last_rx_bytes: int | None = None
-    last_tx_bytes: int | None = None
-    last_handshake_at: int | None = None
-    last_seen_at: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -416,78 +404,27 @@ class Store:
                 is not None
             )
 
-    @staticmethod
-    def _usage_by_peer(db: sqlite3.Connection) -> dict[str, PeerUsage]:
-        rows = db.execute(
-            """SELECT peer_id, rx_bytes_total, tx_bytes_total, last_rx_bytes,
-                      last_tx_bytes, last_handshake_at, last_seen_at FROM peer_usage"""
-        )
-        return {
-            peer_id: PeerUsage(
-                peer_id,
-                int(rx),
-                int(tx),
-                None if last_rx is None else int(last_rx),
-                None if last_tx is None else int(last_tx),
-                handshake,
-                seen,
-            )
-            for peer_id, rx, tx, last_rx, last_tx, handshake, seen in rows
-        }
-
     def accounting_state(
         self,
     ) -> tuple[tuple[PeerRecord, ...], int, dict[str, PeerUsage]]:
         """Read one committed inventory and its baselines without sorting all UUIDs."""
         with self._connection() as db:
             records = tuple(starmap(PeerRecord, db.execute(_INVENTORY_QUERY)))
-            return records, self._pending_count(db), self._usage_by_peer(db)
+            return records, self._pending_count(db), read_usage(db)
 
     def save_usage(self, changes: list[PeerUsage], sampled_at: float) -> None:
         """Checkpoint changed totals and baselines together under the service lock."""
         if not changes:
             return
-        with self._connection(write=True) as connection:
-            connection.executemany(
-                """INSERT INTO peer_usage VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                   ON CONFLICT(peer_id) DO UPDATE SET
-                       rx_bytes_total = excluded.rx_bytes_total,
-                       tx_bytes_total = excluded.tx_bytes_total,
-                       last_rx_bytes = excluded.last_rx_bytes,
-                       last_tx_bytes = excluded.last_tx_bytes,
-                       last_handshake_at = excluded.last_handshake_at,
-                       last_seen_at = excluded.last_seen_at,
-                       sampled_at = excluded.sampled_at""",
-                (
-                    (
-                        row.peer_id,
-                        str(row.rx_bytes_total),
-                        str(row.tx_bytes_total),
-                        None if row.last_rx_bytes is None else str(row.last_rx_bytes),
-                        None if row.last_tx_bytes is None else str(row.last_tx_bytes),
-                        row.last_handshake_at,
-                        row.last_seen_at,
-                        sampled_at,
-                    )
-                    for row in changes
-                ),
-            )
+        with self._connection(write=True) as db:
+            write_usage(db, changes, sampled_at)
 
     def mark_absent(self, peer_ids: list[str]) -> None:
         """Forget old counters before reinstalling peers absent from a fresh dump."""
         if not peer_ids:
             return
-        with self._connection(write=True) as connection:
-            self._clear_baselines(connection, peer_ids)
-
-    @staticmethod
-    def _clear_baselines(db: sqlite3.Connection, peer_ids: Iterable[str]) -> None:
-        now = time.time()
-        db.executemany(
-            """UPDATE peer_usage SET last_rx_bytes = NULL, last_tx_bytes = NULL,
-               sampled_at = ? WHERE peer_id = ? AND last_rx_bytes IS NOT NULL""",
-            ((now, peer_id) for peer_id in peer_ids),
-        )
+        with self._connection(write=True) as db:
+            clear_baselines(db, peer_ids)
 
     @staticmethod
     def _get_operation(
@@ -780,7 +717,7 @@ class Store:
             )
             if changed.rowcount != len(peers):
                 raise StorageError("Access change could not be confirmed")
-            self._clear_baselines(db, (p.id for p in peers if p.state == "suspending"))
+            clear_baselines(db, (p.id for p in peers if p.state == "suspending"))
 
     def request_delete(self, peer_id: str) -> OperationRecord:
         with self._connection(write=True) as connection:
