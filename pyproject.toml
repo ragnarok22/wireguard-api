@@ -59,7 +59,7 @@ all = "error"
 branch = true
 source = [
     "api", "routes", "health", "metrics", "wireguard", "storage", "storage_lock", "storage_schema",
-    "legacy", "settings", "models", "service", "errors", "keys", "configuration",
+    "legacy", "settings", "models", "peer_metadata", "service", "errors", "keys", "configuration",
     "version", "bootstrap", "scripts.release_metadata",
     "stats", "cgroups", "counters", "system_info", "telemetry", "psk", "network_metrics",
     "networking", "commands", "admin", "backup", "backup_crypto", "restore", "doctor", "cli",

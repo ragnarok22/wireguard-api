@@ -29,11 +29,13 @@ from models import (
     CreateResult,
     PeerCreate,
     PeerPage,
+    PeerPatch,
     PeerView,
     PskPreparation,
     ServerView,
 )
 from networking import client_address
+from peer_metadata import PeerMetadata
 from settings import Settings
 from stats import VpnSample, observe_usage
 from storage import OperationRecord, PeerRecord, PeerUsage, Store
@@ -127,6 +129,9 @@ class PeerService:
     def _view(self, record: PeerRecord, snapshot: Snapshot | None) -> PeerView:
         return PeerView(
             id=record.id,
+            name=record.name,
+            description=record.description,
+            external_id=record.external_id,
             public_key=record.public_key,
             address=record.address,
             state=record.state,
@@ -137,6 +142,14 @@ class PeerService:
             if snapshot is None
             else snapshot.peers.get(record.public_key),
         )
+
+    def _stored_view(self, record: PeerRecord) -> PeerView:
+        """A replay or committed edit can succeed even if observation fails."""
+        try:
+            snapshot = self.snapshot(force=True)
+        except WireGuardError:
+            return self._view(record, None)
+        return self._view(record, snapshot)
 
     def _fail(self, operation: OperationRecord, code: str) -> OperationRecord:
         try:
@@ -276,9 +289,15 @@ class PeerService:
         # An omitted flag on retry must follow the original node default.
         explicit = "use_psk" in request.model_fields_set
         use_psk = request.use_psk if explicit else self.settings.psk_default
-        legacy = request.model_dump_json(exclude={"use_psk"})
+        # Exclude only unset metadata: older hashes include null address/public_key.
+        absent = {
+            key for key in PeerMetadata.model_fields if getattr(request, key) is None
+        }
+        legacy = request.model_dump_json(exclude=absent | {"use_psk"})
         without_psk = hashlib.sha256(legacy.encode()).hexdigest()
-        with_psk = hashlib.sha256(request.model_dump_json().encode()).hexdigest()
+        with_psk = hashlib.sha256(
+            request.model_dump_json(exclude=absent).encode()
+        ).hexdigest()
         fingerprint = with_psk if use_psk else without_psk
         with self._mutex, self.store.lock():
             previous = self.store.find_request(request_key)
@@ -290,15 +309,13 @@ class PeerService:
                 record = self.store.get_peer(previous.peer_id)
                 if record is None or record.state == "deleting":
                     raise IdempotencyPeerRevokedError()
-                try:
-                    snapshot: Snapshot | None = self.snapshot(force=True)
-                except WireGuardError:
-                    snapshot = None
                 return CreateResult(
-                    peer=self._view(record, snapshot),
+                    peer=self._stored_view(record),
                     operation=previous,
                     replayed=True,
                 )
+            if request.external_id is not None:
+                self.store.check_external_id(request.external_id)
             # Reconcile exclusivity before allocation; failures cannot free addresses.
             server_key = self.reconcile().public_key
             if request.public_key == server_key:
@@ -310,7 +327,7 @@ class PeerService:
                 private_key, public_key = self.backend.gen_keys()
             psk = self.backend.gen_psk() if use_psk else None
             peer, operation = self.store.create_peer(
-                public_key, address, request_key, fingerprint, psk
+                public_key, address, request_key, fingerprint, psk, metadata=request
             )
             operation, snapshot = self._apply(operation, peer)
             peer = replace(
@@ -330,6 +347,11 @@ class PeerService:
                     psk,
                 ),
             )
+
+    def patch(self, peer_id: str, request: PeerPatch) -> PeerView:
+        with self._mutex, self.store.lock():
+            peer = self.store.update_metadata(peer_id, request)
+            return self._stored_view(peer)
 
     def _active_peer(self, peer_id: str) -> PeerRecord:
         peer = self._record(peer_id)

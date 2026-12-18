@@ -42,6 +42,16 @@ class PublicKeyAlreadyExistsError(ConflictError):
     default_detail = "A peer with this public key already exists"
 
 
+class ExternalIdAlreadyReservedError(ConflictError):
+    code = "external_id_already_reserved"
+    default_detail = "External ID is already reserved"
+
+
+class PeerDeletingError(ConflictError):
+    code = "peer_deleting"
+    default_detail = "Cannot edit a peer being deleted"
+
+
 class IdempotencyKeyMismatchError(ConflictError):
     code = "idempotency_key_mismatch"
     default_detail = "Idempotency key was used for a different request"

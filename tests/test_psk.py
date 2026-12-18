@@ -6,7 +6,15 @@ from contextlib import closing
 from uuid import uuid4
 
 import pytest
-from conftest import AUTH, GENERATED, PLAIN, assert_error, public_key, restart
+from conftest import (
+    AUTH,
+    GENERATED,
+    PLAIN,
+    assert_error,
+    public_key,
+    restart,
+    use_older_schema,
+)
 from fastapi.testclient import TestClient
 
 from api import create_app
@@ -23,10 +31,7 @@ def test_sqlite_v1_upgrade_preserves_plain_pending_peer_and_original_retry(
     peer, op = store.create_peer(
         public_key(9), "10.13.13.9", "old", hashlib.sha256(original).hexdigest()
     )
-    with closing(sqlite3.connect(store.path)) as db, db:
-        db.execute("DROP TABLE peer_usage")
-        db.execute("DROP TABLE peer_psks")
-        db.execute("UPDATE metadata SET version = 1")
+    use_older_schema(store, 1)
     node = restart(http_node)
     for body in (GENERATED, PLAIN):
         replay = node.create(body, "old")

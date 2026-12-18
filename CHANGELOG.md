@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- Set an optional `name`, `description` and unique `external_id` when creating
+  a peer. [Edit these fields](README.md#peer-metadata) with
+  `PATCH /v1/peers/{peer_id}` without interrupting the tunnel.
+
+### Changed
+- Startup upgrades SQLite schemas 1–3 to schema 4. Existing peers start with
+  empty metadata. Take an [offline checkpoint](README.md#consistent-offline-backups)
+  before upgrading and use the original image to restore older archives.
+
 ## [0.11.0] - 2026-12-17
 
 ### Added

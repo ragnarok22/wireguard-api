@@ -6,12 +6,21 @@ from dataclasses import replace
 from uuid import uuid4
 
 import pytest
-from conftest import AUTH, GENERATED, PLAIN, assert_error, public_key, restart
+from conftest import (
+    AUTH,
+    GENERATED,
+    PLAIN,
+    assert_error,
+    public_key,
+    restart,
+    use_older_schema,
+)
 from fastapi.testclient import TestClient
 
 from api import create_app
 from errors import TelemetryError
 from models import PeerCreate
+from storage_schema import SCHEMA_VERSION
 from telemetry import Telemetry
 
 
@@ -177,15 +186,15 @@ def test_intact_restart_counter_reset_and_missing_handshake(http_node, http_kern
 
 def test_v2_upgrade_preserves_psk_and_committed_usage(http_node):
     peer = http_node.create(GENERATED, "psk").peer
-    with closing(sqlite3.connect(http_node.store.path)) as db, db:
-        db.execute("DROP TABLE peer_usage")
-        db.execute("UPDATE metadata SET version = 2")
+    use_older_schema(http_node.store, 2)
     sampler = Telemetry(restart(http_node))
     assert sampler.service.get(peer.id) == peer
     assert sampler.service.is_ready()
     sampler.sample_vpn()
     with closing(sqlite3.connect(http_node.store.path)) as db:
-        assert db.execute("SELECT version FROM metadata").fetchone() == (3,)
+        assert db.execute("SELECT version FROM metadata").fetchone() == (
+            SCHEMA_VERSION,
+        )
         assert db.execute("SELECT peer_id FROM peer_usage").fetchall() == [(peer.id,)]
 
 

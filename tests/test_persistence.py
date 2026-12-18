@@ -11,9 +11,11 @@ from unittest.mock import Mock
 
 import pytest
 from conftest import public_key as key
+from conftest import use_older_schema
 
 import storage_lock
 from errors import ConflictError, NotFoundError, StorageError
+from peer_metadata import PeerMetadata
 from storage import Store
 
 
@@ -251,18 +253,23 @@ def test_delete_supersedes_creation_after_clock_adjustment(tmp_path, monkeypatch
     [
         ("key", "public_key_already_exists"),
         ("address", "address_already_reserved"),
+        ("external_id", "external_id_already_reserved"),
         ("request", "idempotency_key_mismatch"),
     ],
 )
 def test_unique_reservations_are_atomic(tmp_path, duplicate, code):
     store = store_at(tmp_path)
     store.initialize()
-    peer, operation = store.create_peer(key(), "10.0.0.2", "request", "fp")
+    metadata = PeerMetadata(external_id="asset-42")
+    peer, operation = store.create_peer(
+        key(), "10.0.0.2", "request", "fp", metadata=metadata
+    )
     with pytest.raises(ConflictError) as exc:
         store.create_peer(
             key() if duplicate == "key" else key(2),
             "10.0.0.2" if duplicate == "address" else "10.0.0.3",
             "request" if duplicate == "request" else "other",
+            metadata=metadata if duplicate == "external_id" else PeerMetadata(),
         )
     assert exc.value.code == code
     assert store.list_peers() == [peer]
@@ -323,6 +330,7 @@ def test_migration_is_once_only_and_original_preserved(tmp_path, legacy_inventor
     peers = store.list_peers()
     assert len(peers) == 2
     assert all(peer.state == "pending" for peer in peers)
+    assert all(p.name is p.description is p.external_id is None for p in peers)
     assert {op.peer_id for op in store.pending_operations()} == {p.id for p in peers}
     assert all(op.kind == "create" for op in store.pending_operations())
     deletions = []
@@ -786,6 +794,10 @@ def test_deleting_record_without_intent_is_rejected(tmp_path):
     [
         "CREATE VIEW unexpected AS SELECT * FROM peers",
         "ALTER TABLE metadata ADD COLUMN unexpected TEXT",
+        "DROP INDEX peer_external_id",
+        "UPDATE peers SET name = ' untrimmed '",
+        "UPDATE peers SET description = ''",
+        "UPDATE peers SET external_id = zeroblob(8)",
         "INSERT INTO peer_usage VALUES ('missing','0','0',NULL,NULL,NULL,NULL,0)",
         "UPDATE peers SET address = '192.0.2.2'",
         "UPDATE peers SET address = '10.0.0.2/32'",
@@ -863,9 +875,7 @@ def test_readiness_requires_the_initialization_marker(tmp_path):
 def test_inspection_requires_current_schema_and_intact_constraints(tmp_path):
     store = store_at(tmp_path)
     store.initialize()
-    with closing(sqlite3.connect(store.path)) as db, db:
-        db.execute("DROP TABLE peer_usage")
-        db.execute("UPDATE metadata SET version = 2")
+    use_older_schema(store, 2)
     with pytest.raises(StorageError, match="schema"):
         store.inspect()
     store.initialize()

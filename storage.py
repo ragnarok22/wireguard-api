@@ -21,8 +21,10 @@ from uuid import UUID, uuid4
 import storage_schema as schema
 from errors import (
     AddressAlreadyReservedError,
+    ExternalIdAlreadyReservedError,
     IdempotencyKeyMismatchError,
     NotFoundError,
+    PeerDeletingError,
     PskPreparationMismatchError,
     PublicKeyAlreadyExistsError,
     StorageError,
@@ -30,6 +32,7 @@ from errors import (
 from keys import publish_private, validate_nonzero_key
 from legacy import read_legacy
 from networking import client_address, is_interface_name
+from peer_metadata import PeerMetadata
 from psk import load_cipher, psk_digest, seal, unseal
 from storage_lock import StorageLock
 
@@ -46,6 +49,9 @@ class PeerRecord:
     created_at: float
     psk_status: Literal["prepared", "enabling", "enabled", "disabling"] | None = None
     psk_digest: bytes | None = field(default=None, repr=False)
+    name: str | None = None
+    description: str | None = None
+    external_id: str | None = None
 
     @property
     def psk_pending(self) -> bool:
@@ -81,10 +87,15 @@ class OperationRecord:
     fingerprint: str | None = None
 
 
-# Ordinary reads (including telemetry) only need the desired key's digest.
-_PEER_QUERY = """SELECT p.id, p.public_key, p.address, p.state, p.created_at, k.status,
-    CASE WHEN k.status IN ('enabling','enabled') THEN k.digest END AS psk_digest
-    FROM peers p LEFT JOIN peer_psks k ON p.id = k.peer_id"""
+_NO_METADATA = PeerMetadata()
+
+# Keep operator notes out of full-inventory telemetry and reconciliation reads.
+_PEER_COLUMNS = """SELECT p.id, p.public_key, p.address, p.state, p.created_at,
+    k.status,
+    CASE WHEN k.status IN ('enabling','enabled') THEN k.digest END AS psk_digest"""
+_PEER_FROM = " FROM peers p LEFT JOIN peer_psks k ON p.id = k.peer_id"
+_INVENTORY_QUERY = _PEER_COLUMNS + _PEER_FROM
+_PEER_QUERY = _PEER_COLUMNS + ", p.name, p.description, p.external_id" + _PEER_FROM
 
 _KEY_QUERY = """SELECT p.id, p.public_key, k.sealed, k.digest
     FROM peer_psks k JOIN peers p ON p.id = k.peer_id"""
@@ -251,9 +262,19 @@ class Store:
         address: str,
         request_key: str | None,
         fingerprint: str | None,
+        metadata: PeerMetadata = _NO_METADATA,
     ) -> tuple[PeerRecord, OperationRecord]:
         now = time.time()
-        peer = PeerRecord(str(uuid4()), public_key, address, "pending", now)
+        peer = PeerRecord(
+            str(uuid4()),
+            public_key,
+            address,
+            "pending",
+            now,
+            name=metadata.name,
+            description=metadata.description,
+            external_id=metadata.external_id,
+        )
         operation = OperationRecord(
             str(uuid4()),
             peer.id,
@@ -267,8 +288,19 @@ class Store:
             fingerprint,
         )
         connection.execute(
-            "INSERT INTO peers VALUES (?, ?, ?, ?, ?)",
-            (peer.id, public_key, address, peer.state, now),
+            """INSERT INTO peers (id, public_key, address, state, created_at,
+                                  name, description, external_id)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                peer.id,
+                public_key,
+                address,
+                peer.state,
+                now,
+                peer.name,
+                peer.description,
+                peer.external_id,
+            ),
         )
         cls._insert_operation(connection, operation)
         return peer, operation
@@ -343,7 +375,7 @@ class Store:
     ) -> tuple[tuple[PeerRecord, ...], int, dict[str, PeerUsage]]:
         """Read one committed inventory and its baselines without sorting all UUIDs."""
         with self._connection() as db:
-            records = tuple(starmap(PeerRecord, db.execute(_PEER_QUERY)))
+            records = tuple(starmap(PeerRecord, db.execute(_INVENTORY_QUERY)))
             return records, self._pending_count(db), self._usage_by_peer(db)
 
     def save_usage(self, changes: list[PeerUsage], sampled_at: float) -> None:
@@ -420,7 +452,7 @@ class Store:
     ) -> tuple[dict[str, PeerRecord], list[OperationRecord]]:
         """Release the read transaction before executing any kernel commands."""
         with self._connection() as db:
-            rows = db.execute(_PEER_QUERY + " WHERE p.state != 'deleting'")
+            rows = db.execute(_INVENTORY_QUERY + " WHERE p.state != 'deleting'")
             desired = {peer.public_key: peer for peer in starmap(PeerRecord, rows)}
             return desired, self._pending_operations(db)
 
@@ -431,6 +463,21 @@ class Store:
             ).fetchone()
             return None if row is None else OperationRecord(*row)
 
+    @staticmethod
+    def _check_external_id(db: sqlite3.Connection, external_id: str | None) -> None:
+        if (
+            external_id is not None
+            and db.execute(
+                "SELECT 1 FROM peers WHERE external_id = ?", (external_id,)
+            ).fetchone()
+        ):
+            raise ExternalIdAlreadyReservedError()
+
+    def check_external_id(self, external_id: str) -> None:
+        """Reject duplicates before allocation; create rechecks in its transaction."""
+        with self._connection() as db:
+            self._check_external_id(db, external_id)
+
     def create_peer(
         self,
         public_key: str,
@@ -438,6 +485,8 @@ class Store:
         request_key: str | None = None,
         fingerprint: str | None = None,
         psk: str | None = None,
+        *,
+        metadata: PeerMetadata = _NO_METADATA,
     ) -> tuple[PeerRecord, OperationRecord]:
         validate_nonzero_key(public_key)
         address = client_address(address, self._server)
@@ -457,13 +506,37 @@ class Store:
                 raise AddressAlreadyReservedError()
             if used_key:
                 raise PublicKeyAlreadyExistsError()
+            self._check_external_id(connection, metadata.external_id)
             peer, operation = self._insert_peer(
-                connection, public_key, address, request_key, fingerprint
+                connection, public_key, address, request_key, fingerprint, metadata
             )
             if psk is not None:
                 digest = self._insert_psk(connection, peer, psk, None)
                 peer = replace(peer, psk_status="enabled", psk_digest=digest)
             return peer, operation
+
+    def update_metadata(self, peer_id: str, patch: PeerMetadata) -> PeerRecord:
+        changes = patch.model_dump(exclude_unset=True)
+        with self._connection(write=True) as db:
+            peer = self._get_peer(db, peer_id)
+            if peer is None:
+                raise NotFoundError("Peer not found")
+            if peer.state == "deleting":
+                raise PeerDeletingError()
+            updated = replace(
+                peer,
+                name=changes.get("name", peer.name),
+                description=changes.get("description", peer.description),
+                external_id=changes.get("external_id", peer.external_id),
+            )
+            if updated.external_id != peer.external_id:
+                self._check_external_id(db, updated.external_id)
+            db.execute(
+                """UPDATE peers SET name = ?, description = ?, external_id = ?
+                   WHERE id = ?""",
+                (updated.name, updated.description, updated.external_id, peer_id),
+            )
+            return updated
 
     def _insert_psk(
         self,
@@ -696,7 +769,7 @@ class Store:
             schema.quick_check(db)
             if self._pending_count(db):
                 return None
-            return tuple(starmap(PeerRecord, db.execute(_PEER_QUERY)))
+            return tuple(starmap(PeerRecord, db.execute(_INVENTORY_QUERY)))
 
     @staticmethod
     def _pending_count(db: sqlite3.Connection) -> int:

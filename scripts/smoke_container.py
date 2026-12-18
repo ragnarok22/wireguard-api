@@ -209,7 +209,9 @@ def smoke_test(image: str) -> None:
         # Exercise generated slash-containing public keys too, with a bounded
         # search. Deleted candidates are fully reconciled before address reuse.
         for _ in range(32):
-            generated = create({"key_mode": "generated"})
+            generated = create(
+                {"key_mode": "generated", "name": "Laptop", "external_id": "asset-42"}
+            )
             candidate = generated["peer"]
             if "/" in candidate["public_key"]:
                 break
@@ -420,6 +422,12 @@ def smoke_test(image: str) -> None:
             )
 
         wait_for(traffic_rates_ready, "measured tunnel traffic rates", 15)
+        status, content = request(path, "PATCH", {"name": "Travel laptop"})
+        edited = json.loads(content)
+        assert status == 200 and edited["applied"] and edited["name"] == "Travel laptop"
+        for field in ("id", "address", "public_key", "external_id"):
+            assert edited[field] == peer[field]
+        assert nat_traffic()
         assert smoke.has_handshake(name, "wgtest", public_key)
         command("exec", client, "ping", "-c", "1", "-W", "3", "10.77.0.1")
 
@@ -437,6 +445,8 @@ def smoke_test(image: str) -> None:
         assert json.loads(request("/v1/server")[1])["public_key"] == server_key
         status, content = request("/v1/peers")
         restored = json.loads(content)["items"]
+        assert restored[0]["name"] == "Travel laptop"
+        assert restored[0]["external_id"] == "asset-42"
         assert psk not in content and restored[0]["psk_enabled"]
         assert status == 200 and {item["public_key"] for item in restored} == {
             public_key

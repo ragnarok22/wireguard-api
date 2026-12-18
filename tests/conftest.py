@@ -2,7 +2,9 @@
 
 import base64
 import json
+import sqlite3
 from collections.abc import Callable
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -146,6 +148,20 @@ def http_node(tmp_path: Path, http_kernel: FakeWireGuard) -> PeerService:
 def restart(node: PeerService, **overrides: object) -> PeerService:
     """Reopen the same inventory against the existing simulated interface."""
     return start_node(node.settings.model_copy(update=overrides), node.backend)
+
+
+def use_older_schema(store: Store, version: int) -> None:
+    """Recreate the pre-metadata layout with the fixture's existing reservations."""
+    with closing(sqlite3.connect(store.path)) as db, db:
+        db.execute("DROP INDEX peer_external_id")
+        db.execute("ALTER TABLE peers DROP COLUMN external_id")
+        db.execute("ALTER TABLE peers DROP COLUMN description")
+        db.execute("ALTER TABLE peers DROP COLUMN name")
+        if version < 3:
+            db.execute("DROP TABLE peer_usage")
+        if version < 2:
+            db.execute("DROP TABLE peer_psks")
+        db.execute("UPDATE metadata SET version = ?", (version,))
 
 
 @pytest.fixture

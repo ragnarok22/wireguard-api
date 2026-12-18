@@ -15,12 +15,26 @@ from pydantic import (
 )
 
 from keys import validate_nonzero_key
+from peer_metadata import PeerMetadata
 from storage import OperationRecord, PeerState
 from wireguard import PeerStats
 
 
-class PeerCreate(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+class PeerCreate(PeerMetadata):
+    """Metadata is trimmed before length checks. Omitted or null fields start unset."""
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "examples": [
+                {
+                    "key_mode": "generated",
+                    "name": "Office laptop",
+                    "description": "Assigned to IT",
+                    "external_id": "asset-42",
+                }
+            ]
+        }
+    )
 
     key_mode: Literal["generated", "external"]
     public_key: StrictStr | None = None
@@ -48,8 +62,32 @@ class PeerCreate(BaseModel):
         return self
 
 
+class PeerPatch(PeerMetadata):
+    """Send at least one field. Omit a field to keep it or send null to clear it.
+
+    For example, `{"description": null}` clears just the notes.
+    Strings are trimmed before length checks.
+    """
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "minProperties": 1,
+            "examples": [{"name": "Travel laptop"}],
+        }
+    )
+
+    @model_validator(mode="after")
+    def require_edit(self) -> Self:
+        if not self.model_fields_set:
+            raise ValueError("Provide at least one metadata field")
+        return self
+
+
 class PeerView(BaseModel):
     id: str
+    name: str | None
+    description: str | None
+    external_id: str | None
     public_key: str
     address: str
     state: PeerState
