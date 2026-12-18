@@ -15,7 +15,7 @@ from pydantic import (
 )
 
 from keys import validate_nonzero_key
-from peer_metadata import PeerMetadata, ShortText
+from peer_metadata import DnsAddress, PeerMetadata, ShortText
 from storage import OperationRecord, PeerState
 from wireguard import PeerStats
 
@@ -88,6 +88,8 @@ class PeerView(BaseModel):
     name: str | None
     description: str | None
     external_id: str | None
+    dns: DnsAddress | None
+    effective_dns: DnsAddress
     public_key: str
     address: str
     state: PeerState

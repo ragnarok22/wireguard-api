@@ -192,7 +192,7 @@ values take precedence. Compose passes the application settings below.
 | `WG_MSS_CLAMPING` | `true` | Clamp the advertised TCP MSS to the path MTU for connections forwarded between the VPN pool and egress interface. |
 | `WG_DATA_DIR` | `/config` | Persistent data directory; Compose mounts `./config` here. |
 | `WG_PSK_DEFAULT` | `true` | Use a unique PSK for new peers unless `use_psk` is specified. Changing this never rekeys existing peers. |
-| `CLIENT_DNS` | `1.1.1.1` | Single IPv4 DNS address included in client configurations. |
+| `CLIENT_DNS` | `1.1.1.1` | Default IPv4 DNS address for peers without a [DNS override](#per-peer-dns). |
 | `WG_EGRESS_INTERFACE` | Unset | Optional existing egress interface; otherwise discover it from the route to `1.1.1.1`. Must differ from `WG_INTERFACE`. |
 | `WG_COMMAND_TIMEOUT` | `5` | Subprocess timeout in seconds, greater than `0` and at most `60`. |
 | `WG_RECONCILE_INTERVAL` | `5` | Background reconciliation interval in seconds, greater than `0` and at most `300`. |
@@ -322,7 +322,7 @@ Format 1 uses Argon2id (64 MiB, three passes, four lanes, random salt) and
 AES-256-GCM with a fresh nonce. Verification authenticates the archive before
 reading tar entries, checks file digests, server identity, SQLite integrity,
 foreign keys and every stored PSK. It requires the exact producing application
-version and SQLite schema 5. To verify elsewhere without `.env` or a node,
+version and SQLite schema 6. To verify elsewhere without `.env` or a node,
 use `./wireguard-api backup verify backups/node.tar.enc --image IMAGE` with
 the matching image already available locally.
 
@@ -392,12 +392,14 @@ that deployment. Other releases/configurations need an inventory and identity
 review first; arbitrary linuxserver wg-quick configurations are not an automatic
 upgrade path.
 
-Startup transactionally upgrades SQLite formats 1–4 to `metadata.version = 5`.
+Startup transactionally upgrades SQLite formats 1–5 to `metadata.version = 6`.
+Existing peers inherit `CLIENT_DNS` (`dns: null`); version 5 access holds are
+preserved.
 The upgrade preserves access, UUIDs, addresses, client configurations, pending
-operations and idempotency records. Version 4 retains peer metadata; earlier
+operations and idempotency records. Versions 4 and 5 retain peer metadata; earlier
 versions and legacy JSON imports start with `name`, `description` and
-`external_id` set to `null`. Versions 2–4 retain their PSKs; version 1 and
-legacy JSON peers start **without** a PSK. Versions 3 and 4 retain usage totals.
+`external_id` set to `null`. Versions 2–5 retain their PSKs; version 1 and
+legacy JSON peers start **without** a PSK. Versions 3–5 retain usage totals.
 For older formats, accounting starts with the first successful sample.
 
 Take an offline checkpoint before upgrading. Older images require pre-upgrade
@@ -751,6 +753,8 @@ observations, and operation request metadata omitted):
     "name": null,
     "description": null,
     "external_id": null,
+    "dns": null,
+    "effective_dns": "1.1.1.1",
     "public_key": "<client-public-key>",
     "address": "10.13.13.2",
     "state": "active",
@@ -850,8 +854,8 @@ registers a laptop with an inventory ID:
 The API trims leading and trailing whitespace, preserving case and internal
 whitespace. It rejects blank strings, NUL characters and non-string values
 other than `null`. On creation, missing and `null` fields both start unset.
-Create, list and detail responses include all three fields. Keep secrets out
-of metadata: anyone with management access can read it.
+Create, list and detail responses include these fields and [DNS settings](#per-peer-dns).
+Keep secrets out of metadata: anyone with management access can read it.
 
 To rename the laptop and clear its description, send only the fields to
 change. **Omitted fields keep their values; `null` clears a field.** This
@@ -875,8 +879,8 @@ curl --fail-with-body -X PATCH "$API_URL/v1/peers/$PEER_ID" \
 }
 ```
 
-The request needs no `Idempotency-Key` and accepts only the three metadata
-fields above. Empty objects and unknown fields
+The request needs no `Idempotency-Key` and accepts only the metadata
+fields above and `dns`. Empty objects and unknown fields
 return `422`. Edits are atomic and leave the UUID, address, keys, traffic
 counters and tunnel access unchanged. You can edit any peer until deletion begins,
 even when WireGuard is unavailable (`observation: null`, `applied: false`).
@@ -886,6 +890,35 @@ Concurrent claims have one winner; duplicates return `409`
 (`external_id_already_reserved`). Clearing or replacing an ID releases it
 immediately. Once deletion begins, edits return `409` (`peer_deleting`) and
 the ID stays reserved until revocation is verified.
+
+### Per-peer DNS
+
+Both key modes accept an optional `dns` field on creation, for example
+`{"key_mode":"generated","dns":"10.13.13.53"}`. Use a single IPv4 literal
+(no hostname, IPv6, CIDR, port, list or surrounding whitespace).
+Omitting it or sending `null` on creation inherits `CLIENT_DNS`.
+
+Set or change it using `PATCH /v1/peers/{peer_id}` with
+`{"dns":"192.168.1.53"}`; send `{"dns":null}` to restore inheritance.
+Omitting `dns` on PATCH leaves the current override unchanged.
+Create, list, detail and PATCH responses expose the nullable `dns`
+override and the non-null `effective_dns` used in rendered profiles.
+
+The effective resolver is rendered in newly issued configurations, PSK
+preparations and config templates. Changing the node's `CLIENT_DNS` and
+restarting the API changes future renders for inheriting peers only.
+A DNS edit never changes the WireGuard interface, keys, access or counters.
+It does not update an already imported client profile: edit its DNS line
+or reimport a configuration with the existing private key and PSK, if
+enabled. Templates contain placeholders, not recovered secrets. Creation
+retries must use the original DNS override (omitted and null are equivalent);
+retries return current peer data but never reissue credentials.
+
+DNS reachability depends on the client's routes, firewall and resolver.
+With the tunnel connected, verify that the selected resolver answers and
+that a hostname resolves; an internal DNS server must be reachable through
+the node. The API validates syntax, not reachability. The isolated container
+smoke test exercises an override that differs from the global default.
 
 ### Retry semantics and lost responses
 
@@ -1454,7 +1487,7 @@ does not verify your token; follow
    overlapping networks, and an incorrect `WG_EGRESS_INTERFACE`. Bootstrap repairs
    missing owned rules on restart/recreation; it does not continuously reconcile
    firewall rules. Verify the client's IPv4 full-tunnel route (`0.0.0.0/0`), then
-   test an IPv4 destination and the configured `CLIENT_DNS` from the connected
+   test an IPv4 destination and the peer's effective DNS from the connected
    client to distinguish routing from DNS failure.
 5. If only large transfers stall, compare the fragmentation counters during
    the transfer and try the [single-device MTU test](#configuration). With MSS

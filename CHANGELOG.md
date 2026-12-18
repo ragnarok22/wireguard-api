@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- Optional per-peer IPv4 DNS overrides on create and PATCH, with dynamic
+  inheritance of `CLIENT_DNS` and consistent client profile rendering.
+
+### Upgrade
+- Startup upgrades SQLite schemas 1–5 to schema 6. Existing peers inherit
+  `CLIENT_DNS`. Take an offline checkpoint before upgrading and use the
+  original image to restore older archives.
+
 ## [0.11.1] - 2026-12-18
 
 ### Added

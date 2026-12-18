@@ -58,6 +58,7 @@ class PeerRecord:
     name: str | None = None
     description: str | None = None
     external_id: str | None = None
+    dns: str | None = None
 
     @property
     def psk_pending(self) -> bool:
@@ -114,7 +115,9 @@ _PEER_COLUMNS = f"""SELECT p.id, p.public_key, p.address,
     CASE WHEN {_PSK_ENABLED} THEN k.digest END AS psk_digest"""
 _PEER_FROM = " FROM peers p LEFT JOIN peer_psks k ON p.id = k.peer_id"
 _INVENTORY_QUERY = _PEER_COLUMNS + _PEER_FROM
-_PEER_QUERY = _PEER_COLUMNS + ", p.name, p.description, p.external_id" + _PEER_FROM
+_PEER_QUERY = (
+    _PEER_COLUMNS + ", p.name, p.description, p.external_id, p.dns" + _PEER_FROM
+)
 
 _FAIL_OPERATION = """UPDATE operations SET error = ?
     WHERE id = ? AND status = 'pending'"""
@@ -287,6 +290,7 @@ class Store:
             name=metadata.name,
             description=metadata.description,
             external_id=metadata.external_id,
+            dns=metadata.dns,
         )
         operation = OperationRecord(
             str(uuid4()),
@@ -302,8 +306,8 @@ class Store:
         )
         connection.execute(
             """INSERT INTO peers (id, public_key, address, state, created_at,
-                                  name, description, external_id)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                                  name, description, external_id, dns)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 peer.id,
                 public_key,
@@ -313,6 +317,7 @@ class Store:
                 peer.name,
                 peer.description,
                 peer.external_id,
+                peer.dns,
             ),
         )
         cls._insert_operation(connection, operation)
@@ -535,13 +540,20 @@ class Store:
                 name=changes.get("name", peer.name),
                 description=changes.get("description", peer.description),
                 external_id=changes.get("external_id", peer.external_id),
+                dns=changes.get("dns", peer.dns),
             )
             if updated.external_id != peer.external_id:
                 self._check_external_id(db, updated.external_id)
             db.execute(
-                """UPDATE peers SET name = ?, description = ?, external_id = ?
+                """UPDATE peers SET name = ?, description = ?, external_id = ?, dns = ?
                    WHERE id = ?""",
-                (updated.name, updated.description, updated.external_id, peer_id),
+                (
+                    updated.name,
+                    updated.description,
+                    updated.external_id,
+                    updated.dns,
+                    peer_id,
+                ),
             )
             return updated
 
