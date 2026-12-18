@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.11.1] - 2026-12-18
+
 ### Added
 - Set an optional `name`, `description` and unique `external_id` when creating
   a peer. [Edit these fields](README.md#peer-metadata) with
@@ -17,10 +19,14 @@ All notable changes to this project will be documented in this file.
   `external_id`, `address`, `state` and `psk_enabled`. All supplied filters
   apply before UUID pagination.
 
-### Changed
+### Client compatibility
+- Update clients that validate peer states or assume `applied: true`
+  always means the peer is installed in WireGuard.
 - Peer `state` now includes `suspending`, `suspended` and `resuming`.
   For a suspended peer, `applied: true` confirms absence from WireGuard.
   Pending access changes count toward pending operations and block readiness.
+
+### Upgrade
 - Startup upgrades SQLite schemas 1–4 to schema 5. Existing access and metadata
   are preserved. Take an [offline checkpoint](README.md#consistent-offline-backups)
   before upgrading and use the original image to restore older archives.
